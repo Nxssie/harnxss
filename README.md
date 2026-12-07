@@ -83,7 +83,6 @@ state and credentials).
 ## Secrets
 Real credentials never live in this repo. Configs reference env vars:
 - `opencode.json` → `"apiKey": "{env:NX_LLM_GATEWAY_KEY}"`
-- `pi/extensions/llm.ts` → `process.env.NX_LLM_GATEWAY_KEY`
 
 The real value lives only in `~/.config/fish/conf.d/secrets.fish` (gitignored, auto-sourced by fish).
 If `{env:}` ever fails for a custom OpenCode provider, switch that field to `"{file:~/.secrets/gateway-key}"`.
@@ -103,29 +102,11 @@ metadata anymore — only `baseUrl` and optional `disabledPrefixes`/`enabledOver
 providers (OpenAI, Anthropic, OpenRouter…) get accurate limits automatically from LiteLLM's built-in
 cost map; custom/self-hosted models (e.g. OpenCode Go) only report real numbers once set by hand in
 ai-gateway's Models screen (Capabilities section) — otherwise `gen.ts` falls back to generic
-defaults (128k context / 8k output). **Pi** goes one step further and needs no generation step at
-all: `pi/extensions/llm.ts` is hand-written, static code that implements `refreshModels()` and
-re-fetches the same `/model_group/info` from the gateway at runtime.
-
-### Pi default model
-
-Pi resolves the startup model natively in this order: CLI `--model`/`--provider` →
-`settings.json` `defaultProvider` + `defaultModel` → built-in per-provider defaults → first
-available model. The non-obvious failure mode: a provider id and a model id that do not match
-(`"defaultProvider": "nan"` with model `"deepseek-v4-flash"`) silently resolve to nothing and fall
-through to the *first* catalogue entry — which is how a session ends up on an unrelated model with
-no error.
-
-`settings.json` pins the persistent default (`llm` / `nan-deepseek-v4-flash`); the `nan-` prefix is
-part of the model id, not a provider. `pi/extensions/default-model.ts` adds an environment override
-on top: `PI_DEFAULT_MODEL=provider/model` (or a bare, unique model id) applies to every fresh
-session, and is skipped for resumed/forked/reloaded sessions and whenever `--model`/`--provider`/
-`--models` is passed explicitly.
+defaults (128k context / 8k output).
 
 Adding a model means: register it in ai-gateway (filling in Capabilities there if it's a custom
 provider LiteLLM doesn't already know), then re-run `bun run tools/llm/gen.ts` (or `sh install.sh`)
-to refresh OpenCode/Factory — it just appears in Pi on its own next refresh. No repo edits needed
-here anymore; ai-gateway is the single source of truth for model metadata.
+to refresh OpenCode/Factory. No repo edits needed here; ai-gateway is the single source of truth for model metadata.
 
 ## Adding a skill / command
 1. Create `agents/skills/<name>/SKILL.md` (YAML frontmatter: `name`, `description` + markdown body)

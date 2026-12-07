@@ -151,7 +151,7 @@ AGENTS="$HARNXSS/agents/AGENTS.md"
 echo "AI-hub install from: $HARNXSS"
 echo
 
-# ── gateway model codegen (source of truth → opencode + pi + factory) ───────
+# ── gateway model codegen (source of truth → opencode + factory) ───────
 echo "gateway models:"
 if [ -n "${HARNXSS_SKIP_GEN:-}" ]; then
   echo "  skip    HARNXSS_SKIP_GEN set — opencode.json and factory settings left as committed"

@@ -32,5 +32,23 @@
         "baseURL": "https://llm.nxssie.dev/v1"
       }
     }
+  },
+  "permissions": [
+    {
+      "action": "*",
+      "resource": "*",
+      "effect": "allow"
+    }
+  ],
+  "mcp": {
+    "engram": {
+      "type": "local",
+      "command": [
+        "engram",
+        "mcp",
+        "--tools=agent"
+      ],
+      "enabled": true
+    }
   }
 }

@@ -6,10 +6,16 @@
 minimum_release_age = "1d"
 minimum_release_age_excludes = ["claude"]
 
+[settings.npm]
+bun = true
+
 [tools]
 bun = "latest"
 claude = "latest"
+codex = "latest"
 gh = "latest"
+"github:Gentleman-Programming/engram" = "latest"
+"github:anomalyco/opencode" = "latest"
 go = "latest"
 gradle = "latest"
 java = "corretto-25"   # current LTS (Amazon Corretto 25)

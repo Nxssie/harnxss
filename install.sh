@@ -25,6 +25,11 @@
 # Note: ~/.claude/settings.json and ~/.pi/agent/settings.json are COPIED (not symlinked) — both
 # tools rewrite their settings at runtime (model, effort/thinking level, changelog marker) and
 # would otherwise clobber the versioned hub file.
+#
+# Note: the per-agent instruction files (~/.claude/CLAUDE.md, ~/.config/opencode/AGENTS.md,
+# ~/.pi/agent/AGENTS.md), ~/.pi/agent/APPEND_SYSTEM.md, and ~/.config/opencode/opencode.json are
+# also COPIED, not symlinked: seeded once so local per-machine edits never leak back into the hub.
+# Re-seed by deleting the local file and re-running install.sh.
 set -eu
 
 for arg in "$@"; do
@@ -158,10 +163,11 @@ fi
 echo
 
 # ── Canonical AGENTS.md → each tool's instruction file ───────────────────────
+# Seeded once, not symlinked (see note near the top of this script).
 echo "instructions (AGENTS.md):"
-if $present_opencode; then backup_then_link "$AGENTS" "$HOME/.config/opencode/AGENTS.md"; fi
-if $present_claude;   then backup_then_link "$AGENTS" "$HOME/.claude/CLAUDE.md"; fi
-if $present_pi;       then backup_then_link "$AGENTS" "$HOME/.pi/agent/AGENTS.md"; fi
+if $present_opencode; then seed_local_copy "$AGENTS" "$HOME/.config/opencode/AGENTS.md" "local"; fi
+if $present_claude;   then seed_local_copy "$AGENTS" "$HOME/.claude/CLAUDE.md" "local"; fi
+if $present_pi;       then seed_local_copy "$AGENTS" "$HOME/.pi/agent/AGENTS.md" "local"; fi
 
 # ── Tool configs (secrets externalized) ──────────────────────────────────────
 echo "tool configs:"
@@ -170,11 +176,11 @@ if $present_claude; then
   # statusLine hook referenced by settings.json (model · effort · context gauge).
   backup_then_link "$HARNXSS/tools/claude/statusline.ts" "$HOME/.claude/statusline.ts"
 fi
-if $present_opencode; then backup_then_link "$HARNXSS/tools/opencode/opencode.json" "$HOME/.config/opencode/opencode.json"; fi
+if $present_opencode; then seed_local_copy "$HARNXSS/tools/opencode/opencode.json" "$HOME/.config/opencode/opencode.json" "local"; fi
 if $present_mise;     then backup_then_link "$HARNXSS/tools/mise/config.toml"         "$HOME/.config/mise/config.toml"; fi
 if $present_pi; then
   seed_local_copy "$HARNXSS/tools/pi/settings.json" "$HOME/.pi/agent/settings.json" "pi"
-  backup_then_link "$HARNXSS/tools/pi/APPEND_SYSTEM.md"       "$HOME/.pi/agent/APPEND_SYSTEM.md"
+  seed_local_copy "$HARNXSS/tools/pi/APPEND_SYSTEM.md" "$HOME/.pi/agent/APPEND_SYSTEM.md" "local"
   for ext in "$HARNXSS"/tools/pi/extensions/*.ts; do
     [ -f "$ext" ] || continue
     backup_then_link "$ext" "$HOME/.pi/agent/extensions/$(basename "$ext")"

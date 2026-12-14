@@ -140,11 +140,13 @@ present_opencode=false
 present_mise=false
 present_pi=false
 present_droid=false
+present_codex=false
 if have claude   || [ -d "$HOME/.claude" ];          then present_claude=true; fi
 if have opencode || [ -d "$HOME/.config/opencode" ]; then present_opencode=true; fi
 if have mise     || [ -d "$HOME/.config/mise" ];     then present_mise=true; fi
 if have pi       || [ -d "$HOME/.pi/agent" ];        then present_pi=true; fi
 if have droid    || [ -d "$HOME/.factory" ];         then present_droid=true; fi
+if have codex    || [ -d "$HOME/.codex" ];           then present_codex=true; fi
 
 AGENTS="$HARNXSS/agents/AGENTS.md"
 
@@ -202,6 +204,7 @@ for skilldir in "$HARNXSS"/agents/skills/*; do
   if $present_claude;   then backup_then_link "$skilldir" "$HOME/.claude/skills/$name"; fi
   if $present_opencode; then backup_then_link "$skilldir" "$HOME/.config/opencode/skill/$name"; fi
   if $present_pi;       then backup_then_link "$skilldir" "$HOME/.pi/agent/skills/$name"; fi
+  if $present_codex;    then backup_then_link "$skilldir" "$HOME/.agents/skills/$name"; fi
 done
 
 # ── Commands → Claude (and OpenCode) command dirs ────────────────────────────

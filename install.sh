@@ -18,17 +18,13 @@
 #                                                         # bootstraps a persistent clone at that
 #                                                         # path instead and symlinks into it, same
 #                                                         # as a manual git clone + ./install.sh
-#   HARNXSS_SKIP_GEN=1 sh install.sh                    # skip the gateway model codegen, so a
-#                                                         # re-run for symlinks alone doesn't dirty
-#                                                         # the versioned opencode.json/factory files
 #
-# Note: ~/.claude/settings.json and ~/.pi/agent/settings.json are COPIED (not symlinked) — both
-# tools rewrite their settings at runtime (model, effort/thinking level, changelog marker) and
-# would otherwise clobber the versioned hub file.
+# Note: ~/.claude/settings.json is COPIED (not symlinked) — Claude rewrites its settings at
+# runtime (model, effort level, changelog marker) and would otherwise clobber the versioned hub
+# file.
 #
-# Note: the per-agent instruction files (~/.claude/CLAUDE.md, ~/.config/opencode/AGENTS.md,
-# ~/.pi/agent/AGENTS.md), ~/.pi/agent/APPEND_SYSTEM.md, and ~/.config/opencode/opencode.json are
-# also COPIED, not symlinked: seeded once so local per-machine edits never leak back into the hub.
+# Note: the per-agent instruction files (~/.claude/CLAUDE.md, ~/.config/opencode/AGENTS.md) and
+# ~/.config/opencode/opencode.json are also COPIED, not symlinked: seeded once so local per-machine edits never leak back into the hub.
 # Re-seed by deleting the local file and re-running install.sh.
 set -eu
 
@@ -149,17 +145,6 @@ if have codex    || [ -d "$HOME/.codex" ];           then present_codex=true; fi
 AGENTS="$HARNXSS/agents/AGENTS.md"
 
 echo "AI-hub install from: $HARNXSS"
-echo
-
-# ── gateway model codegen (source of truth → opencode + factory) ───────
-echo "gateway models:"
-if [ -n "${HARNXSS_SKIP_GEN:-}" ]; then
-  echo "  skip    HARNXSS_SKIP_GEN set — opencode.json and factory settings left as committed"
-elif have bun; then
-  bun run "$HARNXSS/tools/llm/gen.ts"
-else
-  echo "  skip    bun not found — opencode.json and factory settings NOT regenerated"
-fi
 echo
 
 # ── Canonical AGENTS.md → each tool's instruction file ───────────────────────

@@ -1,23 +1,18 @@
 import { Box, Text, useApp, useInput } from 'ink'
 import React, { useState } from 'react'
-import { ApiKeys } from './screens/ApiKeys.js'
 import { Dashboard } from './screens/Dashboard.js'
 import { Install } from './screens/Install.js'
-import { Models } from './screens/Models.js'
 
-type Screen = 'dashboard' | 'keys' | 'models' | 'install'
+type Screen = 'dashboard' | 'install'
 
 const TABS: Array<{ id: Screen; label: string; num: string }> = [
   { id: 'dashboard', label: 'Dashboard', num: '1' },
-  { id: 'keys',      label: 'API Keys',  num: '2' },
-  { id: 'models',    label: 'Models',    num: '3' },
-  { id: 'install',   label: 'Install',   num: '4' },
+  { id: 'install',   label: 'Install',   num: '2' },
 ]
 
 export function App() {
   const { exit } = useApp()
   const [screen, setScreen] = useState<Screen>('dashboard')
-  const [locked, setLocked] = useState(false)
 
   useInput((input, key) => {
     if (input === 'q') { exit(); return }
@@ -27,10 +22,8 @@ export function App() {
       return
     }
     if (input === '1') { setScreen('dashboard'); return }
-    if (input === '2') { setScreen('keys'); return }
-    if (input === '3') { setScreen('models'); return }
-    if (input === '4') { setScreen('install'); return }
-  }, { isActive: !locked })
+    if (input === '2') { setScreen('install'); return }
+  })
 
   return (
     <Box flexDirection="column">
@@ -50,13 +43,6 @@ export function App() {
 
       <Box paddingX={2} flexDirection="column">
         {screen === 'dashboard' && <Dashboard />}
-        {screen === 'keys' && (
-          <ApiKeys
-            onLock={() => setLocked(true)}
-            onUnlock={() => setLocked(false)}
-          />
-        )}
-        {screen === 'models' && <Models />}
         {screen === 'install' && <Install />}
       </Box>
     </Box>

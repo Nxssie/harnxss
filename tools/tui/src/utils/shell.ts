@@ -1,23 +1,3 @@
-export interface RunResult {
-  stdout: string
-  stderr: string
-  ok: boolean
-}
-
-export async function runScript(scriptPath: string): Promise<RunResult> {
-  const proc = Bun.spawn(['bun', 'run', scriptPath], {
-    stdout: 'pipe',
-    stderr: 'pipe',
-    env: process.env as Record<string, string>,
-  })
-  const [stdout, stderr] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-  ])
-  const exitCode = await proc.exited
-  return { stdout: stdout.trim(), stderr: stderr.trim(), ok: exitCode === 0 }
-}
-
 export async function runInstall(
   scriptPath: string,
   cwd: string,

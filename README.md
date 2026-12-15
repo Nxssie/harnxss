@@ -48,7 +48,7 @@ Then set your secrets and reload the shell:
 
 ```sh
 cp shell/secrets.fish.example ~/.config/fish/conf.d/secrets.fish
-# edit the file, put in the real NX_LLM_GATEWAY_KEY
+# edit the file, put in your real keys
 exec fish
 ```
 
@@ -73,36 +73,10 @@ state and credentials).
 ## Why `AGENTS.md` is the single file
 - **OpenCode** reads `AGENTS.md` natively (global + per-project).
 - **Claude Code** reads `CLAUDE.md` only, so its global file is a symlink → `AGENTS.md`.
-- **Pi** reads `~/.pi/agent/AGENTS.md`, a symlink → `AGENTS.md`; `tools/pi/extensions/*.ts` are linked
-  into `~/.pi/agent/extensions/`.
 
 ## Secrets
-Real credentials never live in this repo. Configs reference env vars:
-- `opencode.json` → `"apiKey": "{env:NX_LLM_GATEWAY_KEY}"`
-
-The real value lives only in `~/.config/fish/conf.d/secrets.fish` (gitignored, auto-sourced by fish).
-If `{env:}` ever fails for a custom OpenCode provider, switch that field to `"{file:~/.secrets/gateway-key}"`.
-
-## Single inference gateway
-Every CLI talks only to a self-hosted LiteLLM proxy (`llm.nxssie.dev`) — never to a provider
-directly. One virtual key (`NX_LLM_GATEWAY_KEY`), one place to add/remove models or rotate
-credentials. The provider catalog itself (which upstreams are wired into LiteLLM) lives in
-`~/Projects/personal/ai-gateway`, not here.
-
-Model *discovery* is zero-config: `tools/llm/gen.ts` calls `GET {baseUrl}/model_group/info` on the
-gateway at generation time — LiteLLM's own endpoint, readable with just the gateway API key, that
-returns each model's context window (`max_input_tokens`), max output tokens (`max_output_tokens`),
-and vision/reasoning support alongside its id. That gets propagated into `opencode.json` and
-`~/.factory/settings.json` (both need a static list). `tools/llm/models.json` carries no per-model
-metadata anymore — only `baseUrl` and optional `disabledPrefixes`/`enabledOverrides` filters. Known
-providers (OpenAI, Anthropic, OpenRouter…) get accurate limits automatically from LiteLLM's built-in
-cost map; custom/self-hosted models (e.g. OpenCode Go) only report real numbers once set by hand in
-ai-gateway's Models screen (Capabilities section) — otherwise `gen.ts` falls back to generic
-defaults (128k context / 8k output).
-
-Adding a model means: register it in ai-gateway (filling in Capabilities there if it's a custom
-provider LiteLLM doesn't already know), then re-run `bun run tools/llm/gen.ts` (or `sh install.sh`)
-to refresh OpenCode/Factory. No repo edits needed here; ai-gateway is the single source of truth for model metadata.
+Real credentials never live in this repo. Configs reference env vars, and the real values live
+only in `~/.config/fish/conf.d/secrets.fish` (gitignored, auto-sourced by fish).
 
 ## Adding a skill / command
 1. Create `agents/skills/<name>/SKILL.md` (YAML frontmatter: `name`, `description` + markdown body)
@@ -110,9 +84,9 @@ to refresh OpenCode/Factory. No repo edits needed here; ai-gateway is the single
 2. Re-run `sh install.sh`. It symlinks the new resource into every present tool.
 
 ## Known caveats
-- **Claude and Pi `settings.json` are copied, not symlinked** — both tools rewrite their settings at
-  runtime (model, effort/thinking level, changelog marker), which would clobber the versioned hub
-  file. The installer seeds each from the hub on first run; the tool owns the local copy after that.
+- **Claude `settings.json` is copied, not symlinked** — Claude rewrites its settings at runtime
+  (model, effort level, changelog marker), which would clobber the versioned hub file. The
+  installer seeds it from the hub on first run; the tool owns the local copy after that.
   Deliberate config changes go into `tools/<tool>/settings.json` and land after deleting the local
   copy (or `.bak.<epoch>` it) and re-running `sh install.sh`.
 - **Claude #25367** — a symlinked skill may log a cosmetic "Unknown skill" warning but still runs.
@@ -121,8 +95,3 @@ to refresh OpenCode/Factory. No repo edits needed here; ai-gateway is the single
   automatically; a GUI launcher that doesn't source fish would leave them empty.
 - **Ephemeral (`curl | sh`) installs don't get the `hn` TUI command** — it needs a persistent path
   to run `bun` against, which an ephemeral install deliberately doesn't leave behind.
-
-## Credits
-
-Inference is served through a self-hosted LiteLLM gateway — see `~/Projects/personal/ai-gateway`
-for the upstream providers wired into it.

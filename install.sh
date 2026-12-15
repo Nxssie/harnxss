@@ -138,13 +138,11 @@ backup_then_link() {
 present_claude=false
 present_opencode=false
 present_mise=false
-present_pi=false
 present_droid=false
 present_codex=false
 if have claude   || [ -d "$HOME/.claude" ];          then present_claude=true; fi
 if have opencode || [ -d "$HOME/.config/opencode" ]; then present_opencode=true; fi
 if have mise     || [ -d "$HOME/.config/mise" ];     then present_mise=true; fi
-if have pi       || [ -d "$HOME/.pi/agent" ];        then present_pi=true; fi
 if have droid    || [ -d "$HOME/.factory" ];         then present_droid=true; fi
 if have codex    || [ -d "$HOME/.codex" ];           then present_codex=true; fi
 
@@ -169,7 +167,6 @@ echo
 echo "instructions (AGENTS.md):"
 if $present_opencode; then seed_local_copy "$AGENTS" "$HOME/.config/opencode/AGENTS.md" "local"; fi
 if $present_claude;   then seed_local_copy "$AGENTS" "$HOME/.claude/CLAUDE.md" "local"; fi
-if $present_pi;       then seed_local_copy "$AGENTS" "$HOME/.pi/agent/AGENTS.md" "local"; fi
 
 # ── Tool configs (secrets externalized) ──────────────────────────────────────
 echo "tool configs:"
@@ -180,21 +177,6 @@ if $present_claude; then
 fi
 if $present_opencode; then seed_local_copy "$HARNXSS/tools/opencode/opencode.json" "$HOME/.config/opencode/opencode.json" "local"; fi
 if $present_mise;     then backup_then_link "$HARNXSS/tools/mise/config.toml"         "$HOME/.config/mise/config.toml"; fi
-if $present_pi; then
-  seed_local_copy "$HARNXSS/tools/pi/settings.json" "$HOME/.pi/agent/settings.json" "pi"
-  seed_local_copy "$HARNXSS/tools/pi/APPEND_SYSTEM.md" "$HOME/.pi/agent/APPEND_SYSTEM.md" "local"
-  for ext in "$HARNXSS"/tools/pi/extensions/*.ts; do
-    [ -f "$ext" ] || continue
-    backup_then_link "$ext" "$HOME/.pi/agent/extensions/$(basename "$ext")"
-  done
-  # Multi-file extensions (own package.json + node_modules, e.g. MCP bridges)
-  # live in a subdirectory and get symlinked whole — pi's loader recurses one
-  # level into extensions/*/package.json.
-  for extdir in "$HARNXSS"/tools/pi/extensions/*/; do
-    [ -f "$extdir/package.json" ] || continue
-    backup_then_link "${extdir%/}" "$HOME/.pi/agent/extensions/$(basename "$extdir")"
-  done
-fi
 
 # ── Skills (first-party) → each tool's skills dir ────────────────────────────
 echo "skills:"
@@ -203,7 +185,6 @@ for skilldir in "$HARNXSS"/agents/skills/*; do
   name=$(basename "$skilldir")
   if $present_claude;   then backup_then_link "$skilldir" "$HOME/.claude/skills/$name"; fi
   if $present_opencode; then backup_then_link "$skilldir" "$HOME/.config/opencode/skill/$name"; fi
-  if $present_pi;       then backup_then_link "$skilldir" "$HOME/.pi/agent/skills/$name"; fi
   if $present_codex;    then backup_then_link "$skilldir" "$HOME/.agents/skills/$name"; fi
 done
 

@@ -3,10 +3,10 @@
 Centralized, self-owned configuration for my AI coding tools. This repo is the **single source of
 truth**: one canonical `AGENTS.md`, my skills, my commands, and each tool's config live here, and an
 installer symlinks them into the **global** config location of every tool. Clone on a new machine,
-run the installer, and Claude Code / OpenCode / Pi are all configured identically.
+run the installer, and Claude Code / OpenCode / Codex are all configured identically.
 
 > Philosophy: one versioned repo holds the real files; the symlinks point *out* into
-> `~/.claude`, `~/.config/opencode`, `~/.pi/agent`. Fully self-owned — no third-party
+> `~/.claude`, `~/.config/opencode`, `~/.agents`. Fully self-owned — no third-party
 > skill manager. **Agnostic by design**: encodes my languages and methodologies, never the content
 > or explicit stack of any specific project.
 
@@ -61,14 +61,10 @@ The installer only touches tools that are present, backs up any existing real fi
 |---------------------------------|-------------------------------------|
 | `agents/AGENTS.md`              | `~/.config/opencode/AGENTS.md`       |
 | `agents/AGENTS.md`              | `~/.claude/CLAUDE.md` (Claude has no AGENTS.md) |
-| `agents/AGENTS.md`              | `~/.pi/agent/AGENTS.md` (if present) |
 | `tools/claude/settings.json`    | `~/.claude/settings.json`            |
 | `tools/opencode/opencode.json`  | `~/.config/opencode/opencode.json`   |
 | `tools/mise/config.toml`        | `~/.config/mise/config.toml` (if present) |
-| `tools/pi/settings.json`        | `~/.pi/agent/settings.json` (copied, if present) |
-| `tools/pi/APPEND_SYSTEM.md`     | `~/.pi/agent/APPEND_SYSTEM.md` (if present) |
-| `tools/pi/extensions/*.ts`      | `~/.pi/agent/extensions/` (if present) |
-| `agents/skills/<name>`          | `~/.claude/skills/`, `~/.config/opencode/skill/`, `~/.pi/agent/skills/` |
+| `agents/skills/<name>`          | `~/.claude/skills/`, `~/.config/opencode/skill/`, `~/.agents/skills/` |
 | `agents/commands/<name>.md`     | `~/.claude/commands/`, `~/.config/opencode/command/` |
 
 Only individual files/subdirs are linked — never the whole `~/.claude/` dir (it also holds runtime

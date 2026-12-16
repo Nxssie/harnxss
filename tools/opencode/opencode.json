@@ -17,5 +17,8 @@
       ],
       "enabled": true
     }
-  }
+  },
+  "disabled_providers": [
+    "nan"
+  ]
 }

@@ -21,8 +21,12 @@ function with-secret --description 'Run a command with secrets from rbw in its e
     set -l specs $argv[1..(math $sep - 1)]
     set -l cmd $argv[(math $sep + 1)..-1]
 
+    # Callers started together (the MCP servers at session start) would each
+    # open pinentry: the agent checks the lock before prompting, not during.
+    # flock serializes them, and rbw unlock is a no-op once the first succeeds.
     if not rbw unlocked 2>/dev/null
-        rbw unlock; or return 1
+        set -l lock (string replace -r '/$' '' -- (set -q XDG_RUNTIME_DIR; and echo $XDG_RUNTIME_DIR; or echo /tmp))/with-secret-unlock.lock
+        flock $lock rbw unlock; or return 1
     end
 
     for spec in $specs

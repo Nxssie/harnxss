@@ -18,6 +18,7 @@ gh = "latest"
 "github:anomalyco/opencode" = "latest"
 go = "latest"
 gradle = "latest"
+hcloud = "latest"
 java = "corretto-25"   # current LTS (Amazon Corretto 25)
 maven = "latest"
 node = "lts"

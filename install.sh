@@ -191,6 +191,16 @@ if $present_opencode; then
   done
 fi
 
+# ── OpenCode Desktop (Rune) plugins → each channel's data dir ─────────────────
+echo "opencode desktop plugins:"
+for datadir in "$HOME"/.local/share/rune-opencode "$HOME"/.local/share/rune-opencode.*; do
+  [ -d "$datadir" ] || continue
+  for plug in "$HARNXSS"/tools/opencode/desktop-plugins/*/; do
+    [ -f "$plug/plugin.toml" ] || continue
+    backup_then_link "${plug%/}" "$datadir/plugins/$(basename "$plug")"
+  done
+done
+
 # ── Persistent SSH agent (systemd socket-activated) ───────────────────────────
 echo "ssh agent:"
 if have systemctl && systemctl --user list-unit-files ssh-agent.socket >/dev/null 2>&1; then

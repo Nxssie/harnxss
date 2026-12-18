@@ -64,6 +64,7 @@ The installer only touches tools that are present, backs up any existing real fi
 | `tools/claude/settings.json`    | `~/.claude/settings.json`            |
 | `tools/opencode/opencode.json`  | `~/.config/opencode/opencode.json`   |
 | `tools/mise/config.toml`        | `~/.config/mise/config.toml` (if present) |
+| `tools/rbw/rbw-agent.service`   | `~/.config/systemd/user/rbw-agent.service` (enabled; if rbw + systemd) |
 | `agents/skills/<name>`          | `~/.claude/skills/`, `~/.config/opencode/skill/`, `~/.agents/skills/` |
 | `agents/commands/<name>.md`     | `~/.claude/commands/`, `~/.config/opencode/command/` |
 

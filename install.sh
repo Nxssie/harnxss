@@ -190,6 +190,24 @@ if have systemctl && systemctl --user list-unit-files ssh-agent.socket >/dev/nul
 else
   echo "  skip    systemd ssh-agent.socket not available"
 fi
+
+# ── Persistent rbw agent (systemd user service) ──────────────────────────────
+# Keeps the unlocked vault alive across sessions; see the unit for why.
+echo "rbw agent:"
+if have rbw-agent && have systemctl && systemctl --user show-environment >/dev/null 2>&1; then
+  backup_then_link "$HARNXSS/tools/rbw/rbw-agent.service" "$HOME/.config/systemd/user/rbw-agent.service"
+  systemctl --user daemon-reload
+  if ! systemctl --user is-active --quiet rbw-agent.service; then
+    # An agent spawned on demand holds the pidfile and would block the service.
+    rbw stop-agent >/dev/null 2>&1 || true
+  fi
+  systemctl --user enable --now rbw-agent.service >/dev/null 2>&1
+  echo "  ok      rbw-agent.service enabled"
+else
+  echo "  skip    rbw-agent or systemd user session not available"
+fi
+
+echo "fish:"
 for f in "$HARNXSS"/shell/conf.d/*.fish; do
   [ -f "$f" ] || continue
   backup_then_link "$f" "$HOME/.config/fish/conf.d/$(basename "$f")"

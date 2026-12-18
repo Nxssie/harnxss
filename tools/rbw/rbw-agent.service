@@ -1,0 +1,17 @@
+# rbw-agent as a user service, so the unlocked vault outlives the shell or
+# agent session that first ran rbw. Spawned on demand instead, the agent lands
+# in that caller's cgroup scope (a terminal, a T3/Orca agent session) and dies
+# with it, which relocks the vault long before lock_timeout.
+[Unit]
+Description=rbw agent (Bitwarden/Vaultwarden CLI)
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/rbw-agent --no-daemonize
+# Always, not on-failure: `rbw stop-agent` and `rbw config set` exit the agent
+# cleanly, and the next rbw call would respawn it inside its own scope again.
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=default.target

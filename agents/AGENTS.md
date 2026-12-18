@@ -9,6 +9,7 @@
 When I ask for DeepSeek subagents ("clankers de DeepSeek"), always use DeepSeek V4.1 Flash, never Pro unless I ask. How to launch them depends on the host:
 
 - **T3 Code** (`delegate_task` is available): `delegate_task` on provider instance `opencode` with the model below.
+- **OpenCode** (its `subagent` tool is available): the `subagent` tool with agent `deepseek-flash-free` (Zen free) or `deepseek-flash` (OpenCode Go), chosen by the model rules below; run it in the background when other work can go on meanwhile.
 - **Orca** (no `delegate_task`, and an Orca session: `ORCA_CLI_COMMAND` or `ORCA_TERMINAL_HANDLE` is set): Orca workers via the `orchestration` skill, `ORCA orchestration worker-start --environment local --worktree current --agent opencode --model <model> --spec "<task>"`, then end the turn and let Orca wake you with `worker_done`.
 
 Model:

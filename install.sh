@@ -182,6 +182,15 @@ for cmd in "$HARNXSS"/agents/commands/*.md; do
   if $present_opencode; then backup_then_link "$cmd" "$HOME/.config/opencode/command/$name"; fi
 done
 
+# ── OpenCode agents (subagent definitions) ───────────────────────────────────
+echo "opencode agents:"
+if $present_opencode; then
+  for agent in "$HARNXSS"/tools/opencode/agents/*.md; do
+    [ -f "$agent" ] || continue
+    backup_then_link "$agent" "$HOME/.config/opencode/agents/$(basename "$agent")"
+  done
+fi
+
 # ── Persistent SSH agent (systemd socket-activated) ───────────────────────────
 echo "ssh agent:"
 if have systemctl && systemctl --user list-unit-files ssh-agent.socket >/dev/null 2>&1; then

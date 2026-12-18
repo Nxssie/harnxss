@@ -1,6 +1,6 @@
 # rbw-agent as a user service, so the unlocked vault outlives the shell or
 # agent session that first ran rbw. Spawned on demand instead, the agent lands
-# in that caller's cgroup scope (a terminal, a T3/Orca agent session) and dies
+# in that caller's cgroup scope (a terminal, a T3 agent session) and dies
 # with it, which relocks the vault long before lock_timeout.
 [Unit]
 Description=rbw agent (Bitwarden/Vaultwarden CLI)

@@ -4,6 +4,10 @@
 - Keep responses short and direct: lead with the answer, use brief bullet points, and skip filler or long explanations unless I ask for more.
 - No emojis in responses, code, commits, or any other output.
 
+## Model providers in OpenCode
+
+When picking a model in OpenCode (subagents, reviews, sessions), prefer the OpenCode Go provider (`opencode-go/...`) whenever it offers the model or an equivalent: it is a flat subscription, so make full use of its included tokens instead of paying per token elsewhere. Look the ID up with the models tool instead of guessing. Only use another provider when Go does not offer the model I named, or when a rule below says so (the Zen free tier is still fine, since it costs nothing). Never pick a paid Zen (`opencode/...`) model when Go has it.
+
 ## DeepSeek subagents
 
 When I ask for DeepSeek subagents ("clankers de DeepSeek"), always use DeepSeek V4.1 Flash, never Pro unless I ask. How to launch them depends on the host:

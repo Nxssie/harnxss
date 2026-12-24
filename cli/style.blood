@@ -1,0 +1,92 @@
+namespace hn
+
+/// The inks of blood-lang.org: near-white text, two greys, the blood red and a warm note.
+@derive(Copy, Eq)
+pub enum Ink {
+    /// `#f2f2f2`, names and headings.
+    Head
+    /// `#8a8a8a`, secondary text.
+    Text
+    /// `#686868`, what needs no attention.
+    Faint
+    /// `#f4475f`, changes and stamps.
+    Red
+    /// `#ffe6a3`, what deserves a look.
+    Warm
+}
+
+/// Whether and how output is colored.
+@derive(Copy, Eq)
+pub struct Paint {
+    pub on: bool = false
+    /// 24-bit color; else the nearest 256-color entry.
+    pub truecolor: bool = true
+}
+
+/// Paint for this process's stdout: off under `NO_COLOR` or when stdout is no terminal, on under
+/// `FORCE_COLOR`.
+pub fn detect_paint() -> Paint needs { std.sys.Env, std.sys.Process } {
+    let truecolor = (std.sys.Env.var("COLORTERM") ?? "") is "truecolor" | "24bit"
+    if (std.sys.Env.var("NO_COLOR") ?? "") != "" { return Paint { on: false } }
+    if (std.sys.Env.var("FORCE_COLOR") ?? "") != "" { return Paint { on: true, truecolor } }
+    if (std.sys.Env.var("TERM") ?? "") == "dumb" { return Paint { on: false } }
+    // The child inherits our stdout, so `test -t 1` asks about it.
+    let c = std.sys.command("sh")
+    c.args = ["-c", "test -t 1"]
+    c.stdout = std.sys.Stream.Inherit
+    let tty = try { std.sys.Process.run(c)?; true } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+    Paint { on: tty, truecolor }
+}
+
+priv fn sgr(ink: Ink, truecolor: bool) -> str {
+    if truecolor {
+        match ink {
+            .Head => "38;2;242;242;242",
+            .Text => "38;2;138;138;138",
+            .Faint => "38;2;104;104;104",
+            .Red => "38;2;244;71;95",
+            .Warm => "38;2;255;230;163",
+        }
+    } else {
+        match ink {
+            .Head => "38;5;255",
+            .Text => "38;5;245",
+            .Faint => "38;5;242",
+            .Red => "38;5;203",
+            .Warm => "38;5;223",
+        }
+    }
+}
+
+/// `s` in `ink`.
+pub fn Paint.ink(p: Paint, ink: Ink, s: str) -> str {
+    if !p.on { return s.clone() }
+    "\u{1b}[${sgr(ink, p.truecolor)}m$s\u{1b}[0m"
+}
+
+/// `s` in `ink`, bold.
+pub fn Paint.bold(p: Paint, ink: Ink, s: str) -> str {
+    if !p.on { return s.clone() }
+    "\u{1b}[1;${sgr(ink, p.truecolor)}m$s\u{1b}[0m"
+}
+
+/// `path` with `home` written as `~`.
+pub fn tilde(path: str, home: str) -> str {
+    if home == "" { return path.clone() }
+    if path == home { return "~" }
+    if path.starts_with("$home/") {
+        let rest: str = path[home.len()..].clone()
+        return "~$rest"
+    }
+    path.clone()
+}
+
+/// `s` followed by spaces up to `width` columns (counted in bytes: names here are ASCII).
+pub fn pad(s: str, width: u64) -> str {
+    let out = s.clone()
+    for _ in s.len()..width { out.push(" ") }
+    out
+}

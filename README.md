@@ -79,6 +79,9 @@ last installed from. Components are declared in `harnxss.toml`: a `[component.KE
 one component; one with `each = "agents/skills/*"` becomes one component per entry (`skill/commit`,
 ...). New skills, commands, agents and plugins are picked up without touching the manifest.
 
+Output uses blood-lang.org's palette (truecolor, 256-color fallback) on a terminal; `NO_COLOR`
+turns it off and `FORCE_COLOR` forces it.
+
 ## What goes where
 
 `harnxss.toml` is the map. In short: skills go to `~/.claude/skills/`, `~/.config/opencode/skill/`

@@ -44,18 +44,23 @@ const MANIFEST: str = "harnxss.toml"
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
     try {
         let cmd = cli.parse<Hn>(std.os.args())?
-        exec(cmd)?
+        exec(cmd, detect_paint())?
         0
     } catch {
-        Refusal { message } => { std.sys.Stdio.eprintln("hn: $message"); 1 },
-        ManifestError { message } => { std.sys.Stdio.eprintln("hn: $message"); 1 },
-        StepError { message } => { std.sys.Stdio.eprintln("hn: $message"); 1 },
-        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("hn: cannot read or write $path"); 1 },
+        Refusal { message } => complain(message),
+        ManifestError { message } => complain(message),
+        StepError { message } => complain(message),
+        std.sys.IoError { path, .. } => complain("cannot read or write $path"),
         u => cli.report(u),
     }
 }
 
-priv fn exec(cmd: Hn) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { Refusal, ManifestError, StepError, std.sys.IoError } {
+priv fn complain(message: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    std.sys.Stdio.eprintln(render_error(message, detect_paint()))
+    1
+}
+
+priv fn exec(cmd: Hn, paint: Paint) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { Refusal, ManifestError, StepError, std.sys.IoError } {
     let home = std.sys.Env.var("HOME") ?? fail Refusal { message: "HOME is not set" }
     let repo = find_repo(home)?
     if cmd is .Repo {} {
@@ -73,7 +78,7 @@ priv fn exec(cmd: Hn) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Pr
     match cmd {
         .List { select } => {
             let picked = if select.len() == 0 { all_of(cs) } else { pick(cs, select)? }
-            std.sys.Stdio.write_out(listing(cs, picked, ctx))?
+            std.sys.Stdio.write_out(render_list(cs, picked, ctx, paint))?
         },
         .Install { all, copy, dry_run, select } => {
             if all == (select.len() > 0) {
@@ -85,18 +90,26 @@ priv fn exec(cmd: Hn) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Pr
                 std.sys.Nonzero { .. } => fail Refusal { message: "cannot run date" },
             }
             let c2 = Ctx { dry_run, copy, stamp: stamp.stdout.trim(), ..ctx }
+            let all_lines: Vec<Line> = []
             for i in picked {
-                std.sys.Stdio.write_out(install(cs[i], c2)?)?
+                let lines = install(cs[i], c2)?
+                std.sys.Stdio.write_out(render_log(lines, paint, home))?
+                all_lines.append_move(lines)
             }
+            std.sys.Stdio.write_out("\n${render_tally(all_lines, paint)}")?
             if !copy && !dry_run { remember(home, repo)? }
         },
         .Remove { force, dry_run, select } => {
             if select.len() == 0 { fail Refusal { message: "name what to remove" } }
             let picked = pick(cs, select)?
             let c2 = Ctx { dry_run, force, ..ctx }
+            let all_lines: Vec<Line> = []
             for i in picked {
-                std.sys.Stdio.write_out(remove(cs[i], c2)?)?
+                let lines = remove(cs[i], c2)?
+                std.sys.Stdio.write_out(render_log(lines, paint, home))?
+                all_lines.append_move(lines)
             }
+            std.sys.Stdio.write_out("\n${render_tally(all_lines, paint)}")?
         },
         .Repo {} => {},
     }
@@ -165,26 +178,4 @@ pub fn pick(cs: Vec<Component>, sel: Vec<str>) -> Vec<u64> fails { Refusal } {
         for i in chosen { hit[i] = true }
     }
     [i for i in 0..cs.len() if hit[i]]
-}
-
-/// The `hn list` table: id, state and detail, one component per line.
-pub fn listing(cs: Vec<Component>, picked: Vec<u64>, ctx: Ctx) -> str needs { std.sys.Fs, std.sys.Process } {
-    let width = loop (k: u64 = 0, w: u64 = 0) {
-        if k == picked.len() { break w }
-        continue(k + 1, std.num.max(w, cs[picked[k]].id.len()))
-    }
-    let out = ""
-    for i in picked {
-        let c = cs[i]
-        let (st, detail) = summary(c, ctx)
-        out.push(c.id)
-        for _ in c.id.len()..width + 2 { out.push(" ") }
-        out.push(st)
-        if detail != "" {
-            for _ in st.len()..11 { out.push(" ") }
-            out.push(detail)
-        }
-        out.push("\n")
-    }
-    out
 }

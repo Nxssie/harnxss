@@ -119,11 +119,11 @@ test "install links, seeds and backs up; remove takes links only" {
         let cfg = std.path.join(home, ".tool/cfg.json")
         std.sys.write_text(cfg, "local")?
         let log = install(cs[0], ctx)?
-        assert log.contains("keep")
+        assert log[0].verb == "keep"
         assert std.sys.Fs.read_text(cfg)? == "local"
 
         // Installing again changes nothing.
-        assert install(cs[1], ctx)?.contains("ok")
+        assert install(cs[1], ctx)?[0].verb == "ok"
 
         for c in cs { let _ = remove(c, ctx)? }
         assert kind_of(alpha) == .None
@@ -149,6 +149,24 @@ test "copy mode copies instead of linking, and stays put when unchanged" {
         let out = std.path.join(home, "out/a")
         assert kind_of(out) == .Some(std.sys.FileKind.Dir)
         assert std.sys.Fs.read_text(std.path.join(out, "f.txt"))? == "x"
-        assert install(cs[0], ctx)?.contains("ok")
+        assert install(cs[0], ctx)?[0].verb == "ok"
     }
+}
+
+test "tally counts verbs in order, plain without paint" {
+    let lines: Vec<Line> = [Line { verb: "link", what: "a" }, Line { verb: "ok", what: "b" }, Line { verb: "link", what: "c" }]
+    assert render_tally(lines, Paint { on: false }) == "2 linked · 1 ok\n"
+    assert render_tally([], Paint { on: false }) == "nothing to do\n"
+}
+
+test "log lines shorten home and pad the verb" {
+    let lines: Vec<Line> = [Line { verb: "keep", what: "/h/.claude/CLAUDE.md", note: "local copy" }]
+    assert render_log(lines, Paint { on: false }, "/h") == "  keep    ~/.claude/CLAUDE.md  local copy\n"
+}
+
+test "paint wraps text in truecolor escapes only when on" {
+    assert Paint { on: false }.ink(Ink.Red, "x") == "x"
+    assert Paint { on: true }.ink(Ink.Red, "x") == "\u{1b}[38;2;244;71;95mx\u{1b}[0m"
+    assert tilde("/h", "/h") == "~"
+    assert tilde("/hx/a", "/h") == "/hx/a"
 }

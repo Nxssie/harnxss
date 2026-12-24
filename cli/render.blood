@@ -1,0 +1,143 @@
+namespace hn
+
+/// How the log shows `verb`: changes in red, what needs a look warm, the rest faint.
+priv fn verb_ink(verb: str) -> Ink {
+    match verb {
+        "link" | "copy" | "seed" | "remove" | "run" => Ink.Red,
+        "backup" | "would" => Ink.Warm,
+        _ => Ink.Faint,
+    }
+}
+
+/// The tally word for `verb`.
+priv fn past(verb: str) -> str {
+    match verb {
+        "link" => "linked",
+        "copy" => "copied",
+        "seed" => "seeded",
+        "remove" => "removed",
+        "run" => "ran",
+        "backup" => "backed up",
+        "would" => "would change",
+        "keep" => "kept",
+        "skip" => "skipped",
+        _ => verb.clone(),
+    }
+}
+
+/// The install or remove log, one line per step.
+pub fn render_log(lines: Vec<Line>, p: Paint, home: str) -> str {
+    let out = ""
+    for l in lines {
+        let ink = verb_ink(l.verb)
+        out.push("  ")
+        out.push(p.ink(ink, pad(l.verb, 8)))
+        out.push(p.ink(if ink == Ink.Faint { Ink.Text } else { Ink.Head }, tilde(l.what, home)))
+        if l.note != "" {
+            out.push("  ")
+            out.push(p.ink(Ink.Faint, l.note))
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// One line counting the log by verb, in the order verbs first appear: `3 linked · 27 ok`.
+pub fn render_tally(lines: Vec<Line>, p: Paint) -> str {
+    let verbs: Vec<str> = []
+    let counts: Vec<u64> = []
+    for l in lines {
+        let at = loop (i: u64 = 0) {
+            if i == verbs.len() { break i }
+            if verbs[i] == l.verb { break i }
+            continue(i + 1)
+        }
+        if at == verbs.len() {
+            verbs.push(l.verb.clone())
+            counts.push(1)
+        } else {
+            counts[at] += 1
+        }
+    }
+    if verbs.len() == 0 { return "${p.ink(Ink.Faint, "nothing to do")}\n" }
+    let parts: Vec<str> = []
+    for i in 0..verbs.len() {
+        let ink = verb_ink(verbs[i])
+        let n = if ink == Ink.Faint { p.ink(Ink.Text, "${counts[i]}") } else { p.bold(ink, "${counts[i]}") }
+        parts.push("$n ${p.ink(Ink.Text, past(verbs[i]))}")
+    }
+    "${std.text.join(parts, p.ink(Ink.Faint, " · "))}\n"
+}
+
+priv fn state_ink(state: str) -> Ink {
+    match state {
+        "installed" => Ink.Text,
+        "missing" => Ink.Red,
+        "partial" | "differs" => Ink.Warm,
+        _ => Ink.Faint,
+    }
+}
+
+/// The `hn list` view: components under their group, each with its state and detail, then a
+/// count by state.
+pub fn render_list(cs: Vec<Component>, picked: Vec<u64>, ctx: Ctx, p: Paint) -> str needs { std.sys.Fs, std.sys.Process } {
+    // Groups in order of first appearance, so a group split across the manifest shows once.
+    let groups: Vec<str> = []
+    for i in picked {
+        let g = group_label(cs[i])
+        if !groups.contains(g) { groups.push(g) }
+    }
+    let width = loop (k: u64 = 0, w: u64 = 0) {
+        if k == picked.len() { break w }
+        continue(k + 1, std.num.max(w, cs[picked[k]].name.len()))
+    }
+    let states: Vec<str> = []
+    let counts: Vec<u64> = []
+    let out = ""
+    for g in groups {
+        if out != "" { out.push("\n") }
+        out.push(p.bold(Ink.Red, g))
+        out.push("\n")
+        for i in picked {
+            let c = cs[i]
+            if group_label(c) != g { continue }
+            let (st, detail) = summary(c, ctx)
+            out.push("  ")
+            out.push(p.ink(Ink.Head, pad(c.name, width + 2)))
+            if detail == "" {
+                out.push(p.ink(state_ink(st), st))
+            } else {
+                out.push(p.ink(state_ink(st), pad(st, 11)))
+                out.push(p.ink(Ink.Faint, detail))
+            }
+            out.push("\n")
+            let at = loop (j: u64 = 0) {
+                if j == states.len() || states[j] == st { break j }
+                continue(j + 1)
+            }
+            if at == states.len() {
+                states.push(st.clone())
+                counts.push(1)
+            } else {
+                counts[at] += 1
+            }
+        }
+    }
+    let parts: Vec<str> = ["${p.bold(Ink.Head, "${picked.len()}")} ${p.ink(Ink.Text, "components")}"]
+    for j in 0..states.len() {
+        parts.push("${p.bold(state_ink(states[j]), "${counts[j]}")} ${p.ink(Ink.Text, states[j])}")
+    }
+    out.push("\n")
+    out.push(std.text.join(parts, p.ink(Ink.Faint, " · ")))
+    out.push("\n")
+    out
+}
+
+priv fn group_label(c: Component) -> str {
+    if c.group == "" { "other" } else { c.group.clone() }
+}
+
+/// An error line: `error:` in bold red, then the message.
+pub fn render_error(message: str, p: Paint) -> str {
+    "${p.bold(Ink.Red, "error:")} $message"
+}

@@ -173,36 +173,41 @@ pub fn step(argv: Vec<str>) needs { std.sys.Process } fails { StepError } {
     }
 }
 
-/// A line of the install or remove log: a verb padded to a column, then what it touched.
-pub fn say(verb: str, what: str) -> str {
-    let pad = if verb.len() < 8 { 8 - verb.len() } else { 1 }
-    let line = "  $verb"
-    for _ in 0..pad { line.push(" ") }
-    line.push(what)
-    line.push("\n")
-    line
+/// One line of the install or remove log: what happened, to what, and why if it needs saying.
+pub struct Line {
+    pub verb: str
+    pub what: str
+    pub note: str = ""
+}
+
+priv fn say(verb: str, what: str) -> Line {
+    Line { verb: verb.clone(), what: what.clone() }
+}
+
+priv fn say_why(verb: str, what: str, note: str) -> Line {
+    Line { verb: verb.clone(), what: what.clone(), note: note.clone() }
 }
 
 /// Places `c` on this machine; returns the log.
-pub fn install(c: Component, ctx: Ctx) -> str needs { std.sys.Fs, std.sys.Process } fails { StepError } {
-    let log = ""
+pub fn install(c: Component, ctx: Ctx) -> Vec<Line> needs { std.sys.Fs, std.sys.Process } fails { StepError } {
+    let log: Vec<Line> = []
     let f = fit(c, ctx)
     if !f.ok {
-        log.push(say("skip", "${c.id} (${f.reason})"))
+        log.push(say_why("skip", c.id, f.reason))
         return log
     }
     let mode = mode_of(c, ctx)
     let ps = paths(c, ctx)
     if c.targets.len() > 0 && ps.len() == 0 {
-        log.push(say("skip", "${c.id} (no target tool found)"))
+        log.push(say_why("skip", c.id, "no target tool found"))
         return log
     }
     for p in ps {
-        log.push(place(c, p, mode, ctx)?)
+        log.append_move(place(c, p, mode, ctx)?)
     }
     for argv in c.run {
         if ctx.dry_run {
-            log.push(say("would", "run ${std.text.join(argv, " ")}"))
+            log.push(say_why("would", std.text.join(argv, " "), "run"))
         } else {
             step(argv)?
             log.push(say("run", std.text.join(argv, " ")))
@@ -211,14 +216,14 @@ pub fn install(c: Component, ctx: Ctx) -> str needs { std.sys.Fs, std.sys.Proces
     log
 }
 
-priv fn place(c: Component, path: str, mode: Mode, ctx: Ctx) -> str needs { std.sys.Fs, std.sys.Process } fails { StepError } {
+priv fn place(c: Component, path: str, mode: Mode, ctx: Ctx) -> Vec<Line> needs { std.sys.Fs, std.sys.Process } fails { StepError } {
     let st = state(c, path, mode)
     if st == State.Installed {
-        return if mode == Mode.Seed { say("keep", "$path (local copy)") } else { say("ok", path) }
+        return [if mode == Mode.Seed { say_why("keep", path, "local copy") } else { say("ok", path) }]
     }
     let verb = match mode { .Link => "link", .Copy => "copy", .Seed => "seed" }
-    if ctx.dry_run { return say("would", "$verb $path") }
-    let log = ""
+    if ctx.dry_run { return [say_why("would", path, verb)] }
+    let log: Vec<Line> = []
     let parent = std.path.parent(path) ?? ""
     if parent != "" { step(["mkdir", "-p", parent])? }
     let .Some(kind) = kind_of(path) else {
@@ -231,7 +236,7 @@ priv fn place(c: Component, path: str, mode: Mode, ctx: Ctx) -> str needs { std.
     } else {
         let bak = "$path.bak.${ctx.stamp}"
         step(["mv", path.clone(), bak.clone()])?
-        log.push(say("backup", "$path -> $bak"))
+        log.push(say_why("backup", path, "to ${base_name(bak)}"))
     }
     put(c.source, path, mode)?
     log.push(say(verb, path))
@@ -247,12 +252,12 @@ priv fn put(source: str, path: str, mode: Mode) needs { std.sys.Process } fails 
 
 /// Takes `c` off this machine; returns the log. Links into the repository go; copies stay unless
 /// `ctx.force`.
-pub fn remove(c: Component, ctx: Ctx) -> str needs { std.sys.Fs, std.sys.Process } fails { StepError } {
-    let log = ""
+pub fn remove(c: Component, ctx: Ctx) -> Vec<Line> needs { std.sys.Fs, std.sys.Process } fails { StepError } {
+    let log: Vec<Line> = []
     for argv in c.undo {
         if !(on_path(argv[0], ctx.path_dirs) || argv[0].starts_with("/")) { continue }
         if ctx.dry_run {
-            log.push(say("would", "run ${std.text.join(argv, " ")}"))
+            log.push(say_why("would", std.text.join(argv, " "), "run"))
         } else {
             step(argv)?
             log.push(say("run", std.text.join(argv, " ")))
@@ -264,15 +269,15 @@ pub fn remove(c: Component, ctx: Ctx) -> str needs { std.sys.Fs, std.sys.Process
         let st = state(c, p, mode)
         let is_ours_link = kind == std.sys.FileKind.Symlink && st == State.Installed
         if kind == std.sys.FileKind.Symlink && !is_ours_link && c.mode == Mode.Link {
-            log.push(say("skip", "$p (links elsewhere)"))
+            log.push(say_why("skip", p, "links elsewhere"))
             continue
         }
         if kind != std.sys.FileKind.Symlink && !ctx.force {
-            log.push(say("keep", "$p (local copy; --force removes it)"))
+            log.push(say_why("keep", p, "local copy; --force removes it"))
             continue
         }
         if ctx.dry_run {
-            log.push(say("would", "remove $p"))
+            log.push(say_why("would", p, "remove"))
             continue
         }
         step(["rm", "-rf", p.clone()])?

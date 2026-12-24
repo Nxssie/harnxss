@@ -3,10 +3,11 @@
 // `exec` runs git and gh where the repository is, for a server that isn't the app's own, such as one
 // in WSL with the app on Windows.
 //
-// `read` reads Bitbucket pull requests through the Atlassian MCP server configured in OpenCode, with
-// the sign-in it already has. No model takes part.
+// `call` works on Bitbucket pull requests through the Atlassian MCP server configured in OpenCode,
+// with the sign-in it already has. No model takes part.
 //
-// - Only the operations in READS run, whatever the caller asks for.
+// - Only the operations in OPERATIONS run, whatever the caller asks for.
+// - Those that can't be undone also need `confirm`: the pull request's number, as the user typed it.
 // - They run without a permission prompt, by the ids of the calls made here: the agent's own calls
 //   to the same MCP tools keep their rules, and a configured `deny` still wins.
 
@@ -14,32 +15,31 @@ import { execFile } from "node:child_process"
 
 const PROGRAMS = ["git", "gh"]
 
-const READS = [
-  "listBitbucketRepoPullRequests",
-  "getBitbucketRepoPullRequest",
-  "listBitbucketRepoPullRequestComments",
-  "getBitbucketRepoPullRequestDiff",
-]
-
-// What `describe` looks up, to learn the inputs of operations this doesn't run yet.
-const LOOKUPS = [
-  "add a comment to a bitbucket pull request",
-  "resolve a bitbucket pull request comment",
-  "approve a bitbucket pull request",
-  "request changes on a bitbucket pull request",
-  "merge a bitbucket pull request",
-  "decline a bitbucket pull request",
-  "list bitbucket pipelines",
-  "get bitbucket pipeline step log",
-]
+// Each operation, and the MCP server's tool that runs it.
+const OPERATIONS: Record<string, "executeRead" | "executeWrite" | "executeDestructive"> = {
+  listBitbucketRepoPullRequests: "executeRead",
+  getBitbucketRepoPullRequest: "executeRead",
+  getBitbucketRepoPullRequestMergeability: "executeRead",
+  listBitbucketRepoPullRequestComments: "executeRead",
+  getBitbucketRepoPullRequestDiff: "executeRead",
+  listBitbucketRepoPipelines: "executeRead",
+  listBitbucketRepoPipelineSteps: "executeRead",
+  getBitbucketRepoPipelineStepLog: "executeRead",
+  addBitbucketRepoPullRequestComment: "executeWrite",
+  resolveBitbucketRepoPullRequestComment: "executeWrite",
+  reopenBitbucketRepoPullRequestComment: "executeWrite",
+  approveBitbucketRepoPullRequest: "executeWrite",
+  requestChangesOnBitbucketRepoPullRequest: "executeWrite",
+  mergeBitbucketRepoPullRequest: "executeDestructive",
+  declineBitbucketRepoPullRequest: "executeDestructive",
+}
 
 const object = { type: "object" }
 const definition = {
   id: "git-pr",
   methods: {
     exec: { input: object, output: object },
-    read: { input: object, output: object },
-    describe: { input: object, output: object },
+    call: { input: object, output: object },
   },
   events: {},
 }
@@ -65,15 +65,6 @@ function dataOf(result: any): unknown {
     if (value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length === 1 && key in value) value = value[key]
   }
   return value
-}
-
-// Names and types without any value, so it can be shared.
-function shape(value: any, depth = 0): unknown {
-  if (Array.isArray(value)) return value.length > 0 && depth < 8 ? [shape(value[0], depth + 1)] : []
-  if (value && typeof value === "object") {
-    return depth < 8 ? Object.fromEntries(Object.entries(value).map(([k, v]) => [k, shape(v, depth + 1)])) : "object"
-  }
-  return value === null ? "null" : typeof value
 }
 
 const reason = (e: any): string => String(e?.message || e).split("\n")[0].slice(0, 300)
@@ -107,15 +98,18 @@ export default {
       }
     }
 
-    // Runs one operation: as its own tool when the server lists it (`?tools=all`), else through
-    // `executeRead`.
-    async function run(operation: string, inputs: Record<string, unknown>, sessionID: string, signal: AbortSignal): Promise<unknown> {
+    // Runs one operation: as its own tool when the server lists it (`?tools=all`), else through the
+    // `execute…` tool of its kind. `fields` picks what comes back.
+    async function run(operation: string, inputs: Record<string, unknown>, fields: string[] | undefined, sessionID: string, signal: AbortSignal): Promise<unknown> {
       const tools = await atlassian()
       const direct = tools.get(operation)
-      if (direct) return dataOf(await call(direct, inputs, sessionID, signal))
-      const execute = tools.get("executeRead")
-      if (!execute) throw new Error("The Atlassian MCP server offers no Bitbucket tools. Its administrator may have them off")
-      const once = () => call(execute, { name: operation, inputs, ...(cloudId ? { cloudId } : {}) }, sessionID, signal)
+      if (direct) {
+        const picks = fields && direct.input?.properties?.responseFields ? { responseFields: fields } : {}
+        return dataOf(await call(direct, { ...inputs, ...picks }, sessionID, signal))
+      }
+      const execute = tools.get(OPERATIONS[operation])
+      if (!execute) throw new Error(`The Atlassian MCP server doesn't offer ${OPERATIONS[operation]}. Its administrator may have it off`)
+      const once = () => call(execute, { name: operation, inputs, ...(fields ? { responseFields: fields } : {}), ...(cloudId ? { cloudId } : {}) }, sessionID, signal)
       try {
         return dataOf(await once())
       } catch (e) {
@@ -155,40 +149,16 @@ export default {
           child.stdin?.end()
         })
       },
-      // { sessionID, operation, inputs } -> { data } or { error }
-      read: async (input: any, context: any) => {
-        if (!READS.includes(input.operation)) return { error: `Not allowed: ${input.operation}` }
+      // { sessionID, operation, inputs, fields?, confirm? } -> { data } or { error }
+      call: async (input: any, context: any) => {
+        const kind = Object.hasOwn(OPERATIONS, input.operation) ? OPERATIONS[input.operation] : null
+        if (!kind) return { error: `Not allowed: ${input.operation}` }
+        const inputs = input.inputs || {}
+        if (kind === "executeDestructive" && (!inputs.prId || input.confirm !== String(inputs.prId))) return { error: "Not confirmed" }
         try {
-          return { data: (await run(input.operation, input.inputs || {}, input.sessionID, context.signal)) ?? null }
-        } catch (e) {
-          return { error: reason(e) }
-        }
-      },
-      // { sessionID, inputs } -> what the server's operations take and the shape of its answers.
-      describe: async (input: any, context: any) => {
-        try {
-          const tools = await atlassian()
-          const out: any = { tools: {}, lookups: {}, answers: {} }
-          for (const name of ["discover", "executeRead", "executeWrite", "executeDestructive"]) out.tools[name] = tools.get(name)?.input ?? null
-          for (const name of tools.keys()) if (/bitbucket/i.test(name)) out.tools[name] = tools.get(name).input ?? null
-          const discover = tools.get("discover")
-          const properties = Object.keys(discover?.input?.properties ?? {})
-          const field = discover?.input?.required?.[0] ?? properties.find((p) => /query|goal|description|prompt/i.test(p)) ?? "query"
-          for (const lookup of discover ? LOOKUPS : []) {
-            try {
-              out.lookups[lookup] = dataOf(await call(discover, { [field]: lookup }, input.sessionID, context.signal))
-            } catch (e) {
-              out.lookups[lookup] = { error: reason(e) }
-            }
-          }
-          for (const operation of READS) {
-            try {
-              out.answers[operation] = shape(await run(operation, input.inputs || {}, input.sessionID, context.signal))
-            } catch (e) {
-              out.answers[operation] = { error: "failed" }
-            }
-          }
-          return { data: out }
+          const data: any = (await run(input.operation, inputs, input.fields, input.sessionID, context.signal)) ?? null
+          if (data && typeof data === "object" && data.error) return { error: reason(typeof data.error === "string" ? data.error : data.error.message || JSON.stringify(data.error)) }
+          return { data }
         } catch (e) {
           return { error: reason(e) }
         }

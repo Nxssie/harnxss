@@ -43,7 +43,7 @@ function mergeText(d) {
     if (d.state === "MERGED") return "Merged";
     if (d.state === "CLOSED") return "Closed without merging";
     if (d.draft) return "Draft: not ready to merge";
-    if (d.readOnly) return d.review === "CHANGES_REQUESTED" ? "Changes requested" : "Open";
+    if (d.blockers && d.blockers.length > 0) return `Blocked: ${d.blockers.join("; ")}`;
     if (d.mergeable === "CONFLICTING") return "Conflicts with the base branch";
     if (d.review === "CHANGES_REQUESTED") return "Changes requested";
     if (d.checks === "failing") return "Some checks are failing";
@@ -51,6 +51,7 @@ function mergeText(d) {
     if (d.checks === "pending") return "Checks are running";
     if (d.mergeState === "BEHIND") return "Behind the base branch";
     if (d.mergeState === "BLOCKED") return "Blocked by the repository's rules";
+    if (d.host === "Bitbucket") return d.blockers ? "Nothing blocks merging" : "Open";
     if (d.mergeable === "UNKNOWN") return "GitHub is still checking for conflicts";
     return "Ready to merge";
 }
@@ -62,7 +63,7 @@ function fence(lang, text) {
     return `${f}${lang}\n${text}\n${f}`;
 }
 
-// `env`: { ctx, run, folder, refresh, act, merge, MERGES, canMerge, prIcon, readBitbucket }, from init.js.
+// `env`: { ctx, run, folder, refresh, act, merge, MERGES, canMerge, prIcon, confirmTwice, callBitbucket }, from init.js.
 module.exports = function createPanel(env) {
     const { ctx, run } = env;
     const Layout = ctx.GetService("Layout");
@@ -103,7 +104,7 @@ module.exports = function createPanel(env) {
         task.spawn(async () => {
             changed.Fire();
             try {
-                e.data = await (e.bitbucket ? B.load(env.readBitbucket, e.repo, e.number) : P.load(run, dir, e.repo, e.number));
+                e.data = await (e.bitbucket ? B.load(env.callBitbucket, e.repo, e.number) : P.load(run, dir, e.repo, e.number));
                 e.error = null;
             } catch (err) {
                 e.error = String((err && err.message) || err);
@@ -122,7 +123,7 @@ module.exports = function createPanel(env) {
         e.diff = d;
         task.spawn(async () => {
             try {
-                const doc = Diff.FromPatch(await (e.bitbucket ? B.patch(env.readBitbucket, e.repo, e.number) : P.patch(run, dir, e.repo, e.number)));
+                const doc = Diff.FromPatch(await (e.bitbucket ? B.patch(env.callBitbucket, e.repo, e.number) : P.patch(run, dir, e.repo, e.number)));
                 if (e.diff !== d) {
                     doc.Close();
                     return;
@@ -146,7 +147,7 @@ module.exports = function createPanel(env) {
         e.logs[job] = log;
         task.spawn(async () => {
             try {
-                log.text = await P.failedLog(run, dir, e.repo, job);
+                log.text = await (e.bitbucket ? B.failedLog(env.callBitbucket, e.repo, job) : P.failedLog(run, dir, e.repo, job));
             } catch (err) {
                 log.error = String((err && err.message) || err);
             }
@@ -167,28 +168,65 @@ module.exports = function createPanel(env) {
         env.act(dir, label, fn, () => load(dir, e));
     }
 
+    // The host's way of doing each thing. Each resolves with { ok, stderr }.
+    function actionsOf(dir, e) {
+        const { repo, number } = e;
+        if (e.bitbucket) {
+            const call = env.callBitbucket;
+            return {
+                comment: (body) => B.comment(call, repo, number, body),
+                reply: (thread, body) => B.comment(call, repo, number, body, thread),
+                review: (oid, event, body) => B.review(call, repo, number, oid, event, body),
+                setResolved: (thread, resolved) => B.setResolved(call, repo, number, thread, resolved),
+            };
+        }
+        return {
+            comment: (body) => P.comment(run, dir, repo, number, body),
+            reply: (thread, body) => P.reply(run, dir, thread, body),
+            review: (oid, event, body) => P.review(run, dir, e.data.id, oid, event, body),
+            setResolved: (thread, resolved) => P.setResolved(run, dir, thread, resolved),
+        };
+    }
+
+    async function mergeBitbucket(dir, e, d, strategy) {
+        const m = B.STRATEGIES[strategy];
+        let body = `#${d.number} ${d.title}\n${d.head} into ${d.base}, ${m.how}. The source branch is ${d.closesBranch ? "closed after merging" : "kept"}.`;
+        if (d.checks === "failing") body += "\n\nSome checks are failing.";
+        if (d.review === "CHANGES_REQUESTED") body += "\nChanges were requested in review.";
+        const typed = await env.confirmTwice({ title: `Merge (${m.title})?`, body, number: d.number, action: "Merge", destructive: d.checks === "failing" });
+        if (typed != null) act(dir, e, `Merge #${d.number}`, () => B.merge(env.callBitbucket, e.repo, e.number, d.oid, strategy, d.closesBranch, typed));
+    }
+
+    async function declineBitbucket(dir, e, d) {
+        const typed = await env.confirmTwice({
+            title: "Decline this pull request?", body: `#${d.number} ${d.title}\n\nBitbucket can't reopen a declined pull request: a new one would be needed.`,
+            number: d.number, action: "Decline", destructive: true,
+        });
+        if (typed != null) act(dir, e, `Decline #${d.number}`, () => B.decline(env.callBitbucket, e.repo, e.number, typed));
+    }
+
     function submit(dir, e) {
         const c = compose;
         const body = editor.Text().trim();
         if (!c || c.key !== e.key || !e.data || env.folder(dir).busy) return;
         if (!body && c.kind !== "approve") return;
-        const d = e.data;
+        const actions = actionsOf(dir, e);
         const send = {
-            comment: () => P.comment(run, dir, e.repo, e.number, body),
-            reply: () => P.reply(run, dir, c.thread, body),
-            approve: () => P.review(run, dir, d.id, c.oid, "APPROVE", body),
-            changes: () => P.review(run, dir, d.id, c.oid, "REQUEST_CHANGES", body),
+            comment: () => actions.comment(body),
+            reply: () => actions.reply(c.thread, body),
+            approve: () => actions.review(c.oid, "APPROVE", body),
+            changes: () => actions.review(c.oid, "REQUEST_CHANGES", body),
         }[c.kind];
         act(dir, e, BOX[c.kind].title, async () => {
             const out = await send();
             // The text stays when it could not be sent.
-            if (out.ok) {
+            if (out.ok || out.sent) {
                 delete drafts[c.target];
                 if (compose === c) {
                     compose = null;
                     editor.SetText("");
                 }
-                return { ok: true, stdout: "" };
+                return out.ok ? { ok: true, stdout: "" } : out;
             }
             return out;
         });
@@ -271,12 +309,20 @@ module.exports = function createPanel(env) {
         const busy = env.folder(dir).busy;
         const merges = (env.folder(dir).state || {}).merges;
         const text = mergeText(d);
-        const bad = d.checks === "failing" || d.mergeable === "CONFLICTING" || d.review === "CHANGES_REQUESTED";
+        const bad = (d.blockers || []).length > 0 || d.checks === "failing" || d.mergeable === "CONFLICTING" || d.review === "CHANGES_REQUESTED";
         const actions = [];
         if (d.state === "OPEN" && d.draft && d.mine) {
             actions.push(button(view, "pr-ready", "Ready for review", () => act(dir, e, "Ready for review", () => P.markReady(run, dir, e.repo, e.number)), { disabled: Boolean(busy) }));
         }
-        if (d.state === "OPEN" && !d.draft) {
+        if (d.state === "OPEN" && e.bitbucket) {
+            const blocked = d.draft || (d.blockers || []).length > 0;
+            for (const s of d.strategies) {
+                actions.push(button(view, `pr-merge-${s}`, B.STRATEGIES[s].title, () => {
+                    task.spawn(() => mergeBitbucket(dir, e, d, s));
+                }, { disabled: Boolean(busy) || blocked }));
+            }
+            actions.push(button(view, "pr-decline", "Decline", () => { task.spawn(() => declineBitbucket(dir, e, d)); }, { variant: "ghost", disabled: Boolean(busy) }));
+        } else if (d.state === "OPEN" && !d.draft) {
             for (const m of merges || []) {
                 actions.push(button(view, `pr-merge-${m}`, env.MERGES[m].title, () => {
                     task.spawn(() => env.merge(dir, e.repo, d, m, () => load(dir, e)));
@@ -314,7 +360,7 @@ module.exports = function createPanel(env) {
         rows.push(ui.row({ w: "full", gap: 6, wrap: true }, [
             t.canReply ? button(view, `pr-reply-${t.id}`, "Reply", () => openBox({ key: e.key, target: `${e.key}:${t.id}`, kind: "reply", thread: t.id, where })) : null,
             t.canToggle ? button(view, `pr-resolve-${t.id}`, t.resolved ? "Unresolve" : "Resolve",
-                () => act(dir, e, t.resolved ? "Unresolve conversation" : "Resolve conversation", () => P.setResolved(run, dir, t.id, !t.resolved))) : null,
+                () => act(dir, e, t.resolved ? "Unresolve conversation" : "Resolve conversation", () => actionsOf(dir, e).setResolved(t.id, !t.resolved))) : null,
             button(view, `pr-chat-${t.id}`, "Add to prompt", () => toChat(
                 `Review comment on ${where} (PR #${e.number}):\n\n${t.hunk ? `${fence("diff", hunk)}\n\n` : ""}${t.comments.map((c) => `${c.author}:\n${c.body}`).join("\n\n")}\n`), { variant: "ghost" }),
         ]));
@@ -336,6 +382,7 @@ module.exports = function createPanel(env) {
             out.push(boxed(`pr-item-${i.id}`, [
                 byline(i.author, i.at, look ? ui.badge({ text: look.text, variant: look.variant }) : null),
                 i.body ? markdown(`pr-md-${i.id}`, i.body) : null,
+                i.canReply ? ui.row({}, [button(view, `pr-reply-${i.id}`, "Reply", () => openBox({ key: e.key, target: `${e.key}:${i.id}`, kind: "reply", thread: i.id, where: `${i.author}'s comment` }))]) : null,
             ]));
         }
         return out;
@@ -389,11 +436,6 @@ module.exports = function createPanel(env) {
 
     function footer(view, dir, e) {
         const d = e.data;
-        if (d.readOnly) {
-            return ui.row({ key: "pr-foot", w: "full", px: 12, py: 8, gap: 6 }, [
-                button(view, "pr-open-host", `Reply or review on ${d.host}`, () => System.OpenExternal(d.url)),
-            ]);
-        }
         const busy = Boolean(env.folder(dir).busy);
         const mine = compose && compose.key === e.key ? compose : null;
         if (!mine) {
@@ -409,7 +451,7 @@ module.exports = function createPanel(env) {
         const moved = mine.oid && mine.oid !== d.oid;
         return ui.col({ key: "pr-foot", w: "full", px: 12, py: 8, gap: 6 }, [
             small(mine.where ? `${box.title} on ${mine.where}` : box.title, { truncate: true }),
-            moved && mine.kind !== "comment" ? small("New commits were pushed since you opened this. The review counts for the older one.", { color: "status-warning" }) : null,
+            moved && mine.kind !== "comment" ? small(e.bitbucket ? "The pull request changed since you opened this. Look at it, then cancel and start again." : "New commits were pushed since you opened this. The review counts for the older one.", { color: "status-warning" }) : null,
             ui.field({ key: "pr-field", editor, multiline: true, w: "full", maxH: 180, placeholder: box.placeholder, label: box.title, readOnly: busy, onSubmit: view.Handler(() => submit(dir, e)) }),
             ui.row({ w: "full", gap: 6, justify: "end" }, [
                 button(view, "pr-cancel", "Cancel", () => openBox(null), { variant: "ghost" }),

@@ -87,15 +87,13 @@ module.exports = plugin.defineWindow((ctx) => {
 
     // ── Bitbucket ──────────────────────────────────────────────────────────────────────────────
 
-    async function atlassian(method, input) {
+    async function callBitbucket(operation, inputs, options) {
         const s = Sessions.Routed();
         if (!s) throw new Error("Open a session first");
-        const out = await rpc(s.directory, method, Object.assign({ sessionID: s.id }, input));
+        const out = await rpc(s.directory, "call", Object.assign({ sessionID: s.id, operation, inputs }, options));
         if (out.error) throw new Error(out.error);
         return out.data;
     }
-
-    const readBitbucket = (operation, inputs) => atlassian("read", { operation, inputs });
 
     // Puts what was last read from Bitbucket in the folder's state.
     function withBitbucket(f) {
@@ -120,7 +118,7 @@ module.exports = plugin.defineWindow((ctx) => {
         task.spawn(async () => {
             const next = { repo, prs: f.bitbucket && f.bitbucket.repo === repo ? f.bitbucket.prs : [], error: null };
             try {
-                next.prs = await B.list(readBitbucket, repo);
+                next.prs = await B.list(callBitbucket, repo);
             } catch (e) {
                 next.error = String((e && e.message) || e);
             }
@@ -262,26 +260,32 @@ module.exports = plugin.defineWindow((ctx) => {
         return null;
     }
 
-    // Asks twice, the second time for the number, then merges. With `pr.oid`, only if that is still the last commit.
+    // Asks before what can't be undone from here: once with the details, then for the pull request's
+    // number. Resolves with the number as typed, or null.
+    async function confirmTwice(spec) {
+        const ok = await Dialog.ConfirmAsync({ title: spec.title, body: spec.body, confirmLabel: "Continue", destructive: spec.destructive });
+        if (!ok) return null;
+        const typed = await Dialog.PromptAsync({
+            title: `${spec.action} #${spec.number}`,
+            body: `This can't be undone from here. Type ${spec.number} to confirm.`,
+            placeholder: String(spec.number),
+            confirmLabel: spec.action,
+        });
+        if (typed == null) return null;
+        const number = typed.trim().replace(/^#/, "");
+        if (number === String(spec.number)) return number;
+        Toast.Error("Nothing was done", "The number doesn't match");
+        return null;
+    }
+
+    // Asks twice, then merges. With `pr.oid`, only if that is still the last commit.
     async function mergePr(dir, repo, pr, method, after) {
         const m = MERGES[method];
         let body = `#${pr.number} ${pr.title}\n${pr.head} into ${pr.base}, ${m.how}. The branch is deleted after merging.`;
         if (pr.checks === "failing") body += "\n\nSome checks are failing.";
         else if (pr.checks === "pending") body += "\n\nSome checks are still running.";
         if (pr.review === "CHANGES_REQUESTED") body += "\nChanges were requested in review.";
-        const ok = await Dialog.ConfirmAsync({ title: `${m.title}?`, body, confirmLabel: "Continue", destructive: pr.checks === "failing" });
-        if (!ok) return;
-        const typed = await Dialog.PromptAsync({
-            title: `Merge #${pr.number} into ${pr.base}`,
-            body: `This can't be undone from here. Type ${pr.number} to confirm.`,
-            placeholder: String(pr.number),
-            confirmLabel: m.title,
-        });
-        if (typed == null) return;
-        if (typed.trim().replace(/^#/, "") !== String(pr.number)) {
-            Toast.Error("Not merged", "The number doesn't match");
-            return;
-        }
+        if (await confirmTwice({ title: `${m.title}?`, body, number: pr.number, action: m.title, destructive: pr.checks === "failing" }) == null) return;
         act(dir, `${m.title} #${pr.number}`, () => G.merge(run, dir, repo, pr.number, method, pr.oid), after);
     }
 
@@ -564,7 +568,7 @@ module.exports = plugin.defineWindow((ctx) => {
         },
     });
 
-    const panel = createPanel({ ctx, run, changed, folder, refresh, act, merge: mergePr, MERGES, canMerge, prIcon, readBitbucket });
+    const panel = createPanel({ ctx, run, changed, folder, refresh, act, merge: mergePr, MERGES, canMerge, prIcon, confirmTwice, callBitbucket });
 
     // The header button: branch, and the pull request with its checks.
     ctx.AddSlot({
@@ -619,8 +623,8 @@ module.exports = plugin.defineWindow((ctx) => {
         },
     });
 
-    // For adding to what Bitbucket support can do: its operations' inputs and the names and types,
-    // never the values, of its answers.
+    // For fixing what Bitbucket support reads wrong: the names and types, never the values, of the
+    // answers.
     ctx.AddCommand({
         id: "describe-bitbucket",
         title: "Git & PR: Copy Bitbucket diagnostics",
@@ -635,7 +639,7 @@ module.exports = plugin.defineWindow((ctx) => {
             }
             task.spawn(async () => {
                 try {
-                    const out = await atlassian("describe", { inputs: B.target(st.bitbucket, pr.number) });
+                    const out = await B.describe(callBitbucket, st.bitbucket, pr.number);
                     System.CopyText(JSON.stringify(out, null, 2));
                     Toast.Success("Diagnostics copied", "Names and types only. Read it before you share it");
                 } catch (e) {

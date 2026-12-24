@@ -632,16 +632,16 @@ module.exports = plugin.defineWindow((ctx) => {
         run: () => {
             const dir = currentDir();
             const st = dir ? folder(dir).state : null;
-            const pr = st && (st.pr || st.others[0]);
-            if (!st || !st.bitbucket || !pr) {
+            const number = st && (panel.shown(dir) || (st.pr || st.others[0] || {}).number);
+            if (!st || !st.bitbucket || !number) {
                 Toast.Error("No Bitbucket pull request", "Open the Git & PR card in a Bitbucket repository with an open pull request first");
                 return;
             }
             task.spawn(async () => {
                 try {
-                    const out = await B.describe(callBitbucket, st.bitbucket, pr.number);
+                    const out = await B.describe(callBitbucket, st.bitbucket, number);
                     System.CopyText(JSON.stringify(out, null, 2));
-                    Toast.Success("Diagnostics copied", "Names and types only. Read it before you share it");
+                    Toast.Success("Diagnostics copied", `Of PR #${number}: names, types, counts and states. Read it before you share it`);
                 } catch (e) {
                     Toast.Error("Could not read the diagnostics", String((e && e.message) || e));
                 }

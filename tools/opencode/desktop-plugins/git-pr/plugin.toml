@@ -1,6 +1,6 @@
 id = "git-pr"
 name = "Git & PR"
-version = "0.4.0"
+version = "0.4.1"
 contract = "1.22"
 description = "The session's branch, its pull request and checks, commit and push, changes against the base branch, and merging, from the session header. Pull requests open in full in a panel: conversation, checks, files and review"
 entry = "init.js"

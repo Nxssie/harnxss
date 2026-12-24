@@ -551,6 +551,13 @@ module.exports = function createPanel(env) {
     });
 
     return {
+        // The number of the pull request on screen, or null.
+        shown(dir) {
+            const s = ctx.GetService("Sessions").Routed();
+            const repo = repoOf(dir);
+            const e = s && repo && Object.values(prs).find((x) => x.repo === repo.name && x.bitbucket === repo.bitbucket && Layout.PanelState(String(x.number), s.id) === "visible");
+            return e ? e.number : null;
+        },
         open(number) {
             Layout.OpenPanel("pr", { instance: String(number) });
         },

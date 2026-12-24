@@ -136,7 +136,8 @@ async function mergeChecksOf(call, repo, number) {
         const check = v.check || {};
         const status = String(v.status || "").toUpperCase();
         return {
-            name: words(check.kind || check.type || "merge check"), reason: v.reason ? words(v.reason) : "", blocking: v.blocking === true,
+            // `check` and `reason` only come with some.
+            name: words(v.type || check.kind || "merge check"), reason: words(v.reason || (v.type && check.kind) || ""), blocking: v.blocking === true,
             state: /^(PASS|SUCCE)/.test(status) ? "passing" : /^FAIL/.test(status) ? "failing" : /^(PENDING|IN_PROGRESS|RUNNING)/.test(status) ? "pending" : "skipped",
         };
     });
@@ -223,7 +224,7 @@ async function load(call, repo, number) {
         id: String(number), number, title: p.title, url: urlOf(repo, number), body: clean(p.summary && p.summary.raw),
         oid: versionOf(p), state: stateOf(p.state), draft: Boolean(p.draft), author: name(p.author), mine: false,
         createdAt: p.created_on || null, head: branch(p.source), base: branch(p.destination),
-        mergeable: "UNKNOWN", mergeState: "", mergeChecks, blockers: mergeChecks && mergeChecks.filter((c) => c.blocking).map((c) => c.reason || c.name), strategies: allowed.length > 0 ? allowed : COMMON, closesBranch: p.close_source_branch === true,
+        mergeable: "UNKNOWN", mergeState: "", mergeChecks, blockers: mergeChecks && mergeChecks.filter((c) => c.blocking).map((c) => c.name), strategies: allowed.length > 0 ? allowed : COMMON, closesBranch: p.close_source_branch === true,
         review: reviewers.some((r) => r.state === "CHANGES_REQUESTED") ? "CHANGES_REQUESTED" : "",
         add: null, del: null, files: null, labels: [], reviewers, commits: null, checkList, checksError,
         checks: states.includes("failing") ? "failing" : states.includes("pending") ? "pending" : states.length > 0 ? "passing" : "none",
@@ -315,7 +316,8 @@ function merged(a, b) {
     return out;
 }
 
-// The shape of each answer the panel reads.
+// The shape of each answer the panel reads, how many comments there are, and Bitbucket's codes for
+// the merge checks and pipeline states.
 async function describe(call, repo, number) {
     const out = {};
     const record = async (operation, inputs, options, where) => {
@@ -329,11 +331,17 @@ async function describe(call, repo, number) {
         }
     };
     await record("getBitbucketRepoPullRequest", {}, { fields: PR_FIELDS });
-    await record("listBitbucketRepoPullRequestComments", { pagelen: PAGE, page: 1 }, { fields: COMMENT_FIELDS });
-    await record("getBitbucketRepoPullRequestMergeability", {});
+    const comments = await record("listBitbucketRepoPullRequestComments", { pagelen: PAGE, page: 1 }, { fields: COMMENT_FIELDS });
+    out.comments = comments && { size: Number(comments.size), received: (comments.values || []).length };
+    const code = (v) => typeof v === "boolean" || (typeof v === "string" && /^\w+$/.test(v)) ? v : undefined;
+    const checks = await record("getBitbucketRepoPullRequestMergeability", {});
+    out.mergeChecks = ((checks && checks.values) || []).map((v) => ({
+        type: code(v.type), kind: code(v.check && v.check.kind), status: code(v.status), state: code(v.state), blocking: code(v.blocking),
+    }));
     const inRepo = (operation, inputs) => record(operation, inputs, {}, target(repo));
     const pipelines = await inRepo("listBitbucketRepoPipelines", { sort: "-created_on", pagelen: 3 });
     const pipeline = pipelines && pipelines.values && pipelines.values[0];
+    out.pipelineStates = ((pipelines && pipelines.values) || []).map((p) => [code(p.state && p.state.name), code(p.state && p.state.result && p.state.result.name)]);
     if (pipeline && pipeline.uuid) {
         const steps = await inRepo("listBitbucketRepoPipelineSteps", { pipelineId: pipeline.uuid });
         const step = steps && steps.values && steps.values[0];

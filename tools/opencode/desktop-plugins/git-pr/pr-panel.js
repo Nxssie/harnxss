@@ -289,6 +289,30 @@ module.exports = function createPanel(env) {
         ]);
     }
 
+    // Whether comments, pipelines or another of Bitbucket's checks hold the merge.
+    function holdups(view, e) {
+        const d = e.data;
+        const count = (state) => d.checkList.filter((c) => c.state === state).length;
+        const parts = [["failing", "failing"], ["pending", "running"], ["passing", "passed"]].filter(([s]) => count(s) > 0).map(([s, word]) => `${count(s)} ${word}`);
+        const line = (key, state, text, detail, action) => ui.row({ key, w: "full", minH: 24, gap: 8, align: "center" }, [
+            ui.icon(CHECKS[state].icon, { size: 14, color: CHECKS[state].color }),
+            ui.text(text, { size: 13, color: "text-chrome", noWrap: true }),
+            small(detail, { grow: 1, shrink: true }),
+            action || null,
+        ]);
+        const go = (tab) => button(view, `pr-go-${tab}`, "View", () => { e.tab = tab; changed.Fire(); }, { variant: "ghost" });
+        const out = [
+            line("pr-hold-comments", d.unresolved > 0 ? "pending" : "passing", "Comments", d.unresolved > 0 ? `${d.unresolved} unresolved` : d.items.length > 0 ? "all resolved" : "none", go("conversation")),
+            line("pr-hold-pipelines", d.checksError ? "skipped" : d.checks === "none" ? "skipped" : d.checks, "Pipelines",
+                d.checksError ? "could not be read" : parts.join(", ") || "none for this commit", go("checks")),
+        ];
+        (d.mergeChecks || []).forEach((c, i) => {
+            if (c.state === "passing" && !c.blocking) return;
+            out.push(line(`pr-hold-${i}`, c.state, c.name, c.reason, c.blocking ? ui.badge({ text: "blocks merging", variant: "danger" }) : null));
+        });
+        return out;
+    }
+
     function overview(view, dir, e) {
         const d = e.data;
         const out = [markdown("pr-body", d.body || "_No description._")];
@@ -331,7 +355,7 @@ module.exports = function createPanel(env) {
         }
         out.push(boxed("pr-merge", [
             ui.text(text, { size: 13, weight: "medium", color: d.state === "OPEN" && bad ? "status-danger" : "text-chrome" }),
-            d.unresolved > 0 ? small(`${d.unresolved} unresolved conversation${d.unresolved === 1 ? "" : "s"}`) : null,
+            ...(e.bitbucket ? holdups(view, e) : [d.unresolved > 0 ? small(`${d.unresolved} unresolved conversation${d.unresolved === 1 ? "" : "s"}`) : null]),
             busy ? ui.row({ gap: 6, align: "center" }, [ui.loader({ size: 12 }), small(busy)]) : null,
             actions.length > 0 ? ui.row({ w: "full", gap: 6, wrap: true }, actions) : null,
         ]));
@@ -390,7 +414,8 @@ module.exports = function createPanel(env) {
 
     function checks(view, dir, e) {
         const d = e.data;
-        if (d.checkList.length === 0) return [small("No checks")];
+        if (d.checksError) return [small(`Could not read the pipelines: ${d.checksError}`, { color: "status-danger" })];
+        if (d.checkList.length === 0) return [small(e.bitbucket ? "No pipelines for this commit" : "No checks")];
         const out = d.checkList.map((c, i) => {
             const look = CHECKS[c.state];
             const log = c.state === "failing" && c.job != null ? c.job : null;
@@ -471,7 +496,7 @@ module.exports = function createPanel(env) {
         const repo = repoOf(dir);
         if (!repo) return message("pr-none", "This folder has no GitHub or Bitbucket remote");
         const e = entry(repo, number);
-        // Bitbucket is read once, and then with Refresh.
+        // Bitbucket is read once, then with Refresh, and by `poll` while its pipelines run.
         if (!e.loading && (e.bitbucket ? e.loadedAt === 0 : Date.now() - e.loadedAt > STALE_MS)) task.defer(() => load(dir, e));
         const d = e.data;
         if (!d) return e.error && !e.loading
@@ -481,6 +506,7 @@ module.exports = function createPanel(env) {
 
         const version = `${e.key}:${changed.Version()}:${env.changed.Version()}`;
         const failing = (d.checkList || []).filter((c) => c.state === "failing").length;
+        const running = (d.checkList || []).filter((c) => c.state === "pending").length;
         const body = e.tab === "files" ? files(e) : view.Memo("pr-content", `${version}:${e.tab}`, () => ui.col(
             { key: `pr-scroll-${e.key}-${e.tab}`, w: "full", grow: 1, minH: 0, scrollY: true, px: 16, py: 12, gap: e.tab === "checks" || e.tab === "commits" ? 2 : 12 },
             e.tab === "conversation" ? conversation(view, dir, e)
@@ -494,7 +520,7 @@ module.exports = function createPanel(env) {
                 items: [
                     { id: "overview", label: "Overview" },
                     { id: "conversation", label: "Conversation", badge: d.items.length > 0 ? String(d.items.length) : undefined },
-                    d.checkList ? { id: "checks", label: "Checks", badge: failing > 0 ? `${failing} failing` : undefined } : null,
+                    d.checkList ? { id: "checks", label: "Checks", badge: failing > 0 ? `${failing} failing` : running > 0 ? `${running} running` : undefined } : null,
                     { id: "files", label: "Files", badge: d.files == null ? undefined : String(d.files) },
                     d.commits ? { id: "commits", label: "Commits" } : null,
                 ].filter(Boolean),
@@ -531,10 +557,12 @@ module.exports = function createPanel(env) {
         // Reads the pull request again when its tab is on screen.
         poll(dir) {
             const s = ctx.GetService("Sessions").Routed();
-            const repo = (env.folder(dir).state || {}).ghRepo;
+            const repo = repoOf(dir);
             if (!s || !repo) return;
             for (const e of Object.values(prs)) {
-                if (!e.bitbucket && e.repo === repo && Date.now() - e.loadedAt > STALE_MS && Layout.PanelState(String(e.number), s.id) === "visible") load(dir, e);
+                if (e.bitbucket !== repo.bitbucket || e.repo !== repo.name) continue;
+                if (e.bitbucket && !(e.data && e.data.state === "OPEN" && e.data.checks !== "none" && e.data.checkList.some((c) => c.state === "pending"))) continue;
+                if (Date.now() - e.loadedAt > STALE_MS * 0.9 && Layout.PanelState(String(e.number), s.id) === "visible") load(dir, e);
             }
         },
     };

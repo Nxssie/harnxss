@@ -1,4 +1,4 @@
-// Bitbucket Cloud pull requests, read through the `atlassian-prs` server plugin, which uses the
+// Bitbucket Cloud pull requests, read through the `git-pr-server` plugin, which uses the
 // Atlassian MCP server signed in on OpenCode. Read-only. `read(operation, inputs)` resolves with the
 // answer or throws.
 

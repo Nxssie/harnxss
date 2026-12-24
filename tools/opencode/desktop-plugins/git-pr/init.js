@@ -25,7 +25,32 @@ module.exports = plugin.defineWindow((ctx) => {
     const Server = ctx.GetService("Server");
 
     const changed = ctx.CreateSignal();
-    const run = (spec) => Process.RunAsync(spec);
+    // Folder -> the key of the server it is on. The app's own (`local`) shares this machine; for
+    // another, such as one in WSL, git and gh run there, through the git-pr-server plugin.
+    const servers = {};
+
+    function serverOf(dir) {
+        const s = Sessions.Routed();
+        if (s && s.directory === dir) servers[dir] = s.serverId;
+        return servers[dir] || "local";
+    }
+
+    // Calls the git-pr-server plugin on the folder's server.
+    async function rpc(dir, method, input, timeout) {
+        const server = serverOf(dir);
+        const res = await Server.RpcAsync("git-pr", method, input, { server, directory: dir, timeout: timeout || 120 });
+        if (!res.ok) {
+            throw new Error(res.json && res.json.type === "rpc.unavailable"
+                ? `The git-pr-server plugin isn't installed on ${server === "local" ? "this machine" : server}`
+                : res.error || `HTTP ${res.status}`);
+        }
+        return (res.json && res.json.output) || res.json || {};
+    }
+
+    async function run(spec) {
+        if (serverOf(spec.cwd) === "local") return Process.RunAsync(spec);
+        return rpc(spec.cwd, "exec", { program: spec.program, args: spec.args, timeout: spec.timeout }, (spec.timeout || 30) + 10);
+    }
 
     // Per folder: { state, loading, loadedAt, busy, showOthers }
     const folders = {};
@@ -51,7 +76,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 f.state = await G.load(run, dir);
                 withBitbucket(f);
             } catch (e) {
-                f.state = { repo: false, error: String(e) };
+                f.state = { repo: false, error: String((e && e.message) || e) };
             }
             f.loading = false;
             f.loadedAt = System.Now();
@@ -62,17 +87,15 @@ module.exports = plugin.defineWindow((ctx) => {
 
     // ── Bitbucket ──────────────────────────────────────────────────────────────────────────────
 
-    async function rpc(method, input) {
+    async function atlassian(method, input) {
         const s = Sessions.Routed();
         if (!s) throw new Error("Open a session first");
-        const res = await Server.RpcAsync("atlassian-prs", method, Object.assign({ sessionID: s.id }, input), { directory: s.directory });
-        if (!res.ok) throw new Error(res.status === 404 ? "The atlassian-prs server plugin isn't installed (hn install opencode-plugin)" : res.error || `HTTP ${res.status}`);
-        const out = (res.json && res.json.output) || res.json || {};
+        const out = await rpc(s.directory, method, Object.assign({ sessionID: s.id }, input));
         if (out.error) throw new Error(out.error);
         return out.data;
     }
 
-    const readBitbucket = (operation, inputs) => rpc("read", { operation, inputs });
+    const readBitbucket = (operation, inputs) => atlassian("read", { operation, inputs });
 
     // Puts what was last read from Bitbucket in the folder's state.
     function withBitbucket(f) {
@@ -389,7 +412,7 @@ module.exports = plugin.defineWindow((ctx) => {
         if (st == null) {
             rows.push(row(view, "git-pr-loading", ui.loader({ size: 14 }), "Reading git…", null, null, { chevron: false, muted: true }));
         } else if (!st.repo) {
-            rows.push(row(view, "git-pr-norepo", ui.icon("git-branch", { size: 16, color: "icon-weak" }), "Not a git repository", null, null, { chevron: false, muted: true }));
+            rows.push(row(view, "git-pr-norepo", ui.icon("git-branch", { size: 16, color: "icon-weak" }), st.error || "Not a git repository", null, null, { chevron: false, muted: true }));
         } else {
             // Branch
             const sync = [st.ahead ? `↑${st.ahead}` : "", st.behind ? `↓${st.behind}` : ""].filter(Boolean).join(" ");
@@ -554,10 +577,10 @@ module.exports = plugin.defineWindow((ctx) => {
             const f = folder(dir);
             if (f.state == null && !f.loading) task.defer(() => refresh(dir));
             const st = f.state;
-            if (st != null && !st.repo) return null;
+            if (st != null && !st.repo && !st.error) return null;
             return view.Memo("git-pr-header", `${dir}:${props.compact ? 1 : 0}:${changed.Version()}`, () => {
                 const parts = [ui.icon("git-branch", { size: 14, color: "icon-weak" })];
-                if (st && !props.compact) parts.push(ui.text(st.branch || "detached", { size: 12, color: "text-muted", truncate: true, maxW: 160 }));
+                if (st && !props.compact) parts.push(ui.text(st.error ? "Git unavailable" : st.branch || "detached", { size: 12, color: "text-muted", truncate: true, maxW: 160 }));
                 if (st && st.pr) {
                     parts.push(prIcon(st.pr, 14));
                     parts.push(ui.text(`#${st.pr.number}`, { size: 12, color: "text-muted", tabular: true }));
@@ -612,7 +635,7 @@ module.exports = plugin.defineWindow((ctx) => {
             }
             task.spawn(async () => {
                 try {
-                    const out = await rpc("describe", { inputs: B.target(st.bitbucket, pr.number) });
+                    const out = await atlassian("describe", { inputs: B.target(st.bitbucket, pr.number) });
                     System.CopyText(JSON.stringify(out, null, 2));
                     Toast.Success("Diagnostics copied", "Names and types only. Read it before you share it");
                 } catch (e) {

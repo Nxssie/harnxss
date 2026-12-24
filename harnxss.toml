@@ -90,17 +90,22 @@ each = "tools/opencode/agents/*.md"
 path = "~/.config/opencode/agents/{file}"
 tool = "opencode"
 
-# Server plugins. `atlassian-prs` is what git-pr reads Bitbucket through.
+# Server plugins. `git-pr-server` is what git-pr reads Bitbucket through, and runs git with on a
+# server that is not the app's own (WSL).
 [component.opencode-plugin]
 each = "tools/opencode/plugins/*.ts"
 path = "~/.config/opencode/plugins/{file}"
 tool = "opencode"
 
-# OpenCode Desktop (Rune): one plugins dir per channel.
+# OpenCode Desktop (Rune): one plugins dir per channel. The second path is the app on Windows, seen
+# from WSL; Windows can't follow WSL's links, so install there with --copy (`curl | sh` does).
 [component.desktop-plugin]
 each = "tools/opencode/desktop-plugins/*"
 marker = "plugin.toml"
-path = "~/.local/share/rune-opencode*/plugins/{name}"
+targets = [
+  { path = "~/.local/share/rune-opencode*/plugins/{name}" },
+  { path = "/mnt/c/Users/*/AppData/Roaming/rune-opencode*/plugins/{name}" },
+]
 
 [component.ssh-agent]
 about = "Persistent ssh-agent (systemd socket-activated)"

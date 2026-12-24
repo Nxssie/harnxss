@@ -1,9 +1,18 @@
-// Lets the Git & PR desktop plugin read Bitbucket pull requests through the Atlassian MCP server
-// configured in OpenCode, with the sign-in it already has. No model takes part.
+// The server half of the Git & PR desktop plugin.
+//
+// `exec` runs git and gh where the repository is, for a server that isn't the app's own, such as one
+// in WSL with the app on Windows.
+//
+// `read` reads Bitbucket pull requests through the Atlassian MCP server configured in OpenCode, with
+// the sign-in it already has. No model takes part.
 //
 // - Only the operations in READS run, whatever the caller asks for.
 // - They run without a permission prompt, by the ids of the calls made here: the agent's own calls
 //   to the same MCP tools keep their rules, and a configured `deny` still wins.
+
+import { execFile } from "node:child_process"
+
+const PROGRAMS = ["git", "gh"]
 
 const READS = [
   "listBitbucketRepoPullRequests",
@@ -26,8 +35,9 @@ const LOOKUPS = [
 
 const object = { type: "object" }
 const definition = {
-  id: "atlassian-prs",
+  id: "git-pr",
   methods: {
+    exec: { input: object, output: object },
     read: { input: object, output: object },
     describe: { input: object, output: object },
   },
@@ -69,7 +79,7 @@ function shape(value: any, depth = 0): unknown {
 const reason = (e: any): string => String(e?.message || e).split("\n")[0].slice(0, 300)
 
 export default {
-  id: "atlassian-prs",
+  id: "git-pr-server",
   async setup(ctx: any) {
     const own = new Set<string>()
     let cloudId: string | undefined
@@ -88,7 +98,7 @@ export default {
     }
 
     async function call(tool: any, input: unknown, sessionID: string, signal: AbortSignal) {
-      const id = `atlassian-prs-${crypto.randomUUID()}`
+      const id = `git-pr-${crypto.randomUUID()}`
       own.add(id)
       try {
         return await tool.execute(input, { sessionID, agent: "build", messageID: `msg_${id}`, id, signal, progress: async () => {} })
@@ -121,6 +131,30 @@ export default {
     }
 
     await ctx.rpc.register(definition, {
+      // { program, args, timeout } -> how it ended, as the desktop's Process service tells it.
+      exec: (input: any, context: any) => {
+        if (!PROGRAMS.includes(input.program)) return Promise.resolve({ ok: false, stdout: "", stderr: "", error: `Not allowed: ${input.program}`, timedOut: false })
+        return new Promise((resolve) => {
+          const child = execFile(
+            input.program,
+            (input.args || []).map(String),
+            {
+              cwd: ctx.location.directory,
+              timeout: (Number(input.timeout) || 30) * 1000,
+              maxBuffer: 64 * 1024 * 1024,
+              signal: context.signal,
+              // Nobody can answer a prompt here.
+              env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GH_PROMPT_DISABLED: "1" },
+            },
+            (e: any, stdout, stderr) => {
+              const code = e ? (typeof e.code === "number" ? e.code : null) : 0
+              const error = !e || code !== null ? null : e.code === "ENOENT" ? `${input.program} isn't installed or on the server's PATH` : reason(e)
+              resolve({ ok: !e, stdout, stderr, timedOut: Boolean(e?.killed), ...(code === null ? {} : { code }), ...(error ? { error } : {}) })
+            },
+          )
+          child.stdin?.end()
+        })
+      },
       // { sessionID, operation, inputs } -> { data } or { error }
       read: async (input: any, context: any) => {
         if (!READS.includes(input.operation)) return { error: `Not allowed: ${input.operation}` }

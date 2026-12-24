@@ -29,6 +29,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const Tabs = ctx.GetService("Tabs");
     const Store = ctx.GetService("Store");
     const Server = ctx.GetService("Server");
+    const Servers = ctx.GetService("Servers");
     const Dialog = ctx.GetService("Dialog");
     const Toast = ctx.GetService("Toast");
 
@@ -98,11 +99,22 @@ module.exports = plugin.defineWindow((ctx) => {
     let sweeping = false;
 
     async function candidates(days) {
-        const [roots, running] = await Promise.all([A.listRoots(Server), A.listRunning(Server)]);
-        const keep = new Set(running);
+        const here = Servers.List().filter((s) => s.key === "local" || s.isLocal || s.key.startsWith("wsl:"));
+        // A server that is off is left for the next sweep; that none answers is an error.
+        const read = await Promise.all(here.map(async ({ key }) => {
+            try {
+                const [roots, running] = await Promise.all([A.listRoots(Server, key), A.listRunning(Server, key)]);
+                return { roots, running };
+            } catch (error) {
+                return { error };
+            }
+        }));
+        const answered = read.filter((r) => !r.error);
+        if (answered.length === 0) throw read.length > 0 ? read[0].error : new Error("No server on this machine");
+        const roots = answered.flatMap((r) => r.roots);
+        const keep = new Set(answered.flatMap((r) => r.running));
         const seen = pending.Get();
         for (const s of all()) {
-            if (s.serverId !== "local") continue;
             const busy = T.statusOf(s) === "busy";
             // A running or waiting subagent keeps its root.
             if (busy || T.isWaiting(s)) keep.add(s.parentId || s.id);
@@ -126,7 +138,7 @@ module.exports = plugin.defineWindow((ctx) => {
 
     async function restore(infos) {
         let failed = 0;
-        for (const info of infos) if (!(await A.setArchived(Server, info.id, false))) failed++;
+        for (const info of infos) if (!(await A.setArchived(Server, info, false))) failed++;
         if (failed > 0) Toast.Error("Some sessions weren't restored", `${failed} of ${infos.length} failed`);
     }
 
@@ -136,7 +148,7 @@ module.exports = plugin.defineWindow((ctx) => {
         const gone = [];
         for (const info of infos) {
             if (archiveDays.Get() !== days) break; // changed or turned off meanwhile
-            if (await A.setArchived(Server, info.id, true)) gone.push(info);
+            if (await A.setArchived(Server, info, true)) gone.push(info);
         }
         if (gone.length === 0) return;
         remember(gone);

@@ -1,6 +1,6 @@
 id = "session-triage"
 name = "Session triage"
-version = "0.3.1"
+version = "0.3.2"
 contract = "1.15"
 description = "A Needs you tray in the sidebar: sessions waiting on you, failed or finished and not yet opened, by project. Can archive sessions left quiet for some days"
 entry = "init.js"

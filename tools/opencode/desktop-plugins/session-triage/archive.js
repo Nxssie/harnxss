@@ -1,8 +1,8 @@
 // Auto-archive: which sessions have gone quiet, and the requests that archive and restore them.
-// Only the app's own server, and only root sessions: subagents follow their root.
+// Only servers on this machine (the app's own, WSL's), and only root sessions: subagents follow
+// their root.
 
 const DAY_MS = 86400000;
-const LOCAL = { server: "local" };
 const PAGE = 200;
 const MAX_PAGES = 50;
 
@@ -25,19 +25,19 @@ function quiet(infos, days, now, keep, done) {
     });
 }
 
-async function get(Server, path) {
-    const res = await Server.RequestAsync("GET", path, undefined, LOCAL);
+async function get(Server, server, path) {
+    const res = await Server.RequestAsync("GET", path, undefined, { server });
     if (!res.ok || !res.json) throw new Error(res.error || `HTTP ${res.status}`);
     return res.json;
 }
 
-// Every root session not archived yet.
-async function listRoots(Server) {
+// Every root session of a server not archived yet, each with its `server`.
+async function listRoots(Server, server) {
     const out = [];
     let query = "&archived=false&parentID=null";
     for (let i = 0; i < MAX_PAGES; i++) {
-        const page = await get(Server, `/api/session?limit=${PAGE}${query}`);
-        out.push(...page.data);
+        const page = await get(Server, server, `/api/session?limit=${PAGE}${query}`);
+        out.push(...page.data.map((info) => Object.assign({ server }, info)));
         const next = page.cursor && page.cursor.next;
         if (!next || page.data.length === 0) break;
         query = `&cursor=${Server.EncodeUri(next)}`;
@@ -46,12 +46,12 @@ async function listRoots(Server) {
 }
 
 // The ids of the sessions running now.
-async function listRunning(Server) {
-    return Object.keys((await get(Server, "/api/session/active")).data);
+async function listRunning(Server, server) {
+    return Object.keys((await get(Server, server, "/api/session/active")).data);
 }
 
-async function setArchived(Server, id, archived) {
-    const res = await Server.RequestAsync("PATCH", `/api/session/${Server.EncodeUri(id)}`, { archived }, LOCAL);
+async function setArchived(Server, info, archived) {
+    const res = await Server.RequestAsync("PATCH", `/api/session/${Server.EncodeUri(info.id)}`, { archived }, { server: info.server });
     return res.ok;
 }
 

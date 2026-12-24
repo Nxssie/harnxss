@@ -91,7 +91,7 @@ build_hn() {
   fi
   [ -n "$blood" ] || return 1
   echo "building hn with $blood"
-  (cd "$HARNXSS/cli" && "$blood" build -o "$hn.new") || return 1
+  (cd "$HARNXSS/cli" && "$blood" pkg fetch >/dev/null && "$blood" build -o "$hn.new") || return 1
   mv "$hn.new" "$hn"
 }
 

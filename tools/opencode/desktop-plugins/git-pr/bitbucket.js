@@ -166,6 +166,7 @@ function stepState(state) {
     return result === "NOT_RUN" || result === "SKIPPED" ? "skipped" : "pending";
 }
 
+// The first of these that any step is in is the pipeline's.
 const ORDER = ["failing", "pending", "passing", "skipped"];
 
 // The commit's last pipelines. A pull request names its commit by a short hash, which the filter by
@@ -185,14 +186,18 @@ async function pipelinesOf(call, repo, commit, head) {
     return { pipelines: untold.slice(0, 1), exact: false };
 }
 
-// The steps of the commit's pipelines, or `error` when they can't be read.
+// The steps of the commit's pipelines, in order and each with its pipeline as `group`, or `error` when they can't be read.
 async function checksOf(call, repo, commit, head) {
     try {
         const { pipelines, exact } = await pipelinesOf(call, repo, commit, head);
         const steps = await Promise.all(pipelines.map((p) =>
             read(call, "listBitbucketRepoPipelineSteps", Object.assign({ pipelineId: p.uuid, pagelen: 100 }, target(repo)), STEP_FIELDS, listOf("uuid"))));
         const list = pipelines.flatMap((p, i) => {
-            const common = { detail: `Pipeline #${p.build_number}${exact ? "" : " (latest of the branch)"}`, url: `https://bitbucket.org/${repo}/pipelines/results/${p.build_number}` };
+            const states = [stepState(p.state), ...steps[i].values.map((x) => stepState(x.state))];
+            const common = {
+                detail: "", url: `https://bitbucket.org/${repo}/pipelines/results/${p.build_number}`,
+                group: { id: p.uuid, title: `Pipeline #${p.build_number}`, note: exact ? "" : "latest of the branch", state: ORDER.find((o) => states.includes(o)) },
+            };
             // One that has just started may have no steps yet.
             if (steps[i].values.length === 0) return [Object.assign({ name: "Pipeline", state: stepState(p.state), job: null, seconds: null }, common)];
             return steps[i].values.map((x) => Object.assign({
@@ -200,7 +205,7 @@ async function checksOf(call, repo, commit, head) {
                 seconds: x.started_on && x.completed_on ? (Date.parse(x.completed_on) - Date.parse(x.started_on)) / 1000 : null,
             }, common));
         });
-        return { list: list.sort((a, b) => ORDER.indexOf(a.state) - ORDER.indexOf(b.state)), error: null };
+        return { list, error: null };
     } catch (e) {
         return { list: [], error: String((e && e.message) || e) };
     }

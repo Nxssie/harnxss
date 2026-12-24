@@ -289,11 +289,16 @@ module.exports = function createPanel(env) {
         ]);
     }
 
+    // "1 failing, 2 running, 3 passed"
+    function tally(list) {
+        const count = (state) => list.filter((c) => c.state === state).length;
+        return [["failing", "failing"], ["pending", "running"], ["passing", "passed"], ["skipped", "skipped"]]
+            .filter(([s]) => count(s) > 0).map(([s, word]) => `${count(s)} ${word}`).join(", ");
+    }
+
     // Whether comments, pipelines or another of Bitbucket's checks hold the merge.
     function holdups(view, e) {
         const d = e.data;
-        const count = (state) => d.checkList.filter((c) => c.state === state).length;
-        const parts = [["failing", "failing"], ["pending", "running"], ["passing", "passed"]].filter(([s]) => count(s) > 0).map(([s, word]) => `${count(s)} ${word}`);
         const line = (key, state, text, detail, action) => ui.row({ key, w: "full", minH: 24, gap: 8, align: "center" }, [
             ui.icon(CHECKS[state].icon, { size: 14, color: CHECKS[state].color }),
             ui.text(text, { size: 13, color: "text-chrome", noWrap: true }),
@@ -304,7 +309,7 @@ module.exports = function createPanel(env) {
         const out = [
             line("pr-hold-comments", d.unresolved > 0 ? "pending" : "passing", "Comments", d.unresolved > 0 ? `${d.unresolved} unresolved` : d.items.length > 0 ? "all resolved" : "none", go("conversation")),
             line("pr-hold-pipelines", d.checksError ? "skipped" : d.checks === "none" ? "skipped" : d.checks, "Pipelines",
-                d.checksError ? "could not be read" : parts.join(", ") || "none for this commit", go("checks")),
+                d.checksError ? "could not be read" : tally(d.checkList) || "none for this commit", go("checks")),
         ];
         (d.mergeChecks || []).forEach((c, i) => {
             if (c.state === "passing" && !c.blocking) return;
@@ -412,32 +417,66 @@ module.exports = function createPanel(env) {
         return out;
     }
 
+    // A pipeline, with its steps folded until the user opens it.
+    function pipeline(view, e, id, steps, row) {
+        const { group, url } = steps[0][0];
+        const key = `pipeline:${id}`;
+        const shown = Boolean(e.open[key]);
+        const look = CHECKS[group.state];
+        return ui.col({ key: `pr-pipeline-${id}`, w: "full" }, [
+            ui.row({ w: "full", h: 32, gap: 8, align: "center" }, [
+                ui.row({
+                    key: `pr-pipeline-head-${id}`, role: "button", label: `${group.title}, ${shown ? "hide" : "show"} steps`, grow: 1, shrink: true, gap: 8, align: "center", cursor: "pointer",
+                    onPress: view.Handler(() => { e.open[key] = !shown; changed.Fire(); }),
+                }, [
+                    ui.icon(shown ? "chevron-down" : "chevron-right", { size: 14, color: "icon-weak" }),
+                    ui.icon(look.icon, { size: 14, color: look.color }),
+                    ui.text(group.title, { size: 13, weight: "medium", color: "text-chrome", noWrap: true }),
+                    small([tally(steps.map(([c]) => c)), group.note].filter(Boolean).join(" · "), { truncate: true, grow: 1, shrink: true }),
+                ]),
+                ui.iconButton({ key: `pr-pipeline-url-${id}`, icon: "arrow-up-right", size: "small", variant: "ghost", label: `Open ${group.title}`, onPress: view.Handler(() => System.OpenExternal(url)) }),
+            ]),
+            shown ? ui.col({ w: "full", pl: 22 }, steps.map(([c, i]) => row(c, i))) : null,
+        ]);
+    }
+
     function checks(view, dir, e) {
         const d = e.data;
         if (d.checksError) return [small(`Could not read the pipelines: ${d.checksError}`, { color: "status-danger" })];
         if (d.checkList.length === 0) return [small(e.bitbucket ? "No pipelines for this commit" : "No checks")];
-        const out = d.checkList.map((c, i) => {
+        const row = (c, i) => {
             const look = CHECKS[c.state];
             const log = c.state === "failing" && c.job != null ? c.job : null;
-            const row = ui.row({ w: "full", h: 28, gap: 8, align: "center" }, [
+            const line = ui.row({ w: "full", h: 28, gap: 8, align: "center" }, [
                 ui.icon(look.icon, { size: 14, color: look.color }),
                 ui.text(c.name, { size: 13, color: c.state === "skipped" ? "text-weak" : "text-chrome", truncate: true, shrink: true }),
                 small(c.detail, { truncate: true, grow: 1, shrink: true, color: "text-weaker" }),
                 small(c.state === "skipped" ? "skipped" : c.state === "pending" ? "running" : took(c.seconds), { tabular: true, noWrap: true }),
                 log != null ? button(view, `pr-log-${log}`, e.open[log] ? "Hide log" : "Log", () => toggleLog(dir, e, log)) : null,
-                c.url ? ui.iconButton({ key: `pr-check-url-${i}`, icon: "arrow-up-right", size: "small", variant: "ghost", label: `Open ${c.name}`, onPress: view.Handler(() => System.OpenExternal(c.url)) }) : null,
+                c.url && !c.group ? ui.iconButton({ key: `pr-check-url-${i}`, icon: "arrow-up-right", size: "small", variant: "ghost", label: `Open ${c.name}`, onPress: view.Handler(() => System.OpenExternal(c.url)) }) : null,
             ]);
-            if (log == null || !e.open[log]) return ui.col({ key: `pr-check-${i}`, w: "full" }, [row]);
+            if (log == null || !e.open[log]) return ui.col({ key: `pr-check-${i}`, w: "full" }, [line]);
             const l = e.logs[log] || {};
             return ui.col({ key: `pr-check-${i}`, w: "full", gap: 6, pb: 8 }, [
-                row,
+                line,
                 l.error ? small(l.error, { color: "status-danger" })
                     : l.text == null ? ui.loader({ size: 14 })
                         : markdown(`pr-log-text-${log}`, fence("", l.text || "(empty)")),
                 l.text ? ui.row({}, [button(view, `pr-log-chat-${log}`, "Add to prompt",
                     () => toChat(`The check "${c.name}" fails on PR #${e.number}. End of its log:\n\n${fence("", l.text)}\n`), { variant: "ghost" })]) : null,
             ]);
+        };
+        const out = [];
+        const groups = new Map();
+        d.checkList.forEach((c, i) => {
+            if (!c.group) {
+                out.push(row(c, i));
+                return;
+            }
+            if (!groups.has(c.group.id)) groups.set(c.group.id, []);
+            groups.get(c.group.id).push([c, i]);
         });
+        for (const [id, steps] of groups) out.push(pipeline(view, e, id, steps, row));
         if (d.hidden.checks > 0) out.push(small(`${d.hidden.checks} more on GitHub`));
         return out;
     }

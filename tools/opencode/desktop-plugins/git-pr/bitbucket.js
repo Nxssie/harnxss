@@ -123,6 +123,20 @@ function itemsOf(comments) {
 // A code, such as MINIMUM_APPROVALS, as words; a sentence as it is.
 const words = (text) => /^\w+$/.test(text) ? text.replace(/_/g, " ").toLowerCase() : text;
 
+// What it means that each check isn't met. Others show their code as words.
+const UNMET = {
+    minimum_successful_builds: "Not enough successful builds",
+    in_progress_builds: "Builds still running",
+    failed_builds: "Some builds failed",
+    no_changes_requested: "Changes were requested",
+    resolved_tasks: "Unresolved tasks",
+    minimum_approvals: "Not enough approvals",
+    maximum_commits_behind: "Too far behind the base branch",
+    git_mergeability_check: "Conflicts with the base branch",
+    current_user_permission_check: "You can't merge into this branch",
+    pullrequest_state_check: "The pull request isn't open",
+};
+
 // Bitbucket's own checks before merging: { name, reason, state, blocking }; null when they can't be read.
 async function mergeChecksOf(call, repo, number) {
     let answer;
@@ -133,13 +147,14 @@ async function mergeChecksOf(call, repo, number) {
     }
     if (!answer || !Array.isArray(answer.values)) return null;
     return answer.values.filter(Boolean).map((v) => {
-        const check = v.check || {};
+        // `standard_merge_check` says which one in `check`; the others, in their type.
+        const code = (v.check && v.check.kind) || v.type || "merge_check";
         const status = String(v.status || "").toUpperCase();
-        return {
-            // `check` and `reason` only come with some.
-            name: words(v.type || check.kind || "merge check"), reason: words(v.reason || (v.type && check.kind) || ""), blocking: v.blocking === true,
-            state: /^(PASS|SUCCE)/.test(status) ? "passing" : /^FAIL/.test(status) ? "failing" : /^(PENDING|IN_PROGRESS|RUNNING)/.test(status) ? "pending" : "skipped",
-        };
+        const state = /^PASS/.test(status) ? "passing" : code === "in_progress_builds" && status === "FAILED" ? "pending"
+            : status === "FAILED" ? "failing" : status === "PENDING" ? "pending" : "skipped";
+        const unmet = status === "FAILED" && Object.hasOwn(UNMET, code) ? UNMET[code] : null;
+        const reason = v.reason ? words(v.reason) : status === "UNKNOWN" ? "could not be checked" : "";
+        return { name: unmet || words(code), reason, blocking: v.blocking === true, state };
     });
 }
 
@@ -330,7 +345,10 @@ async function describe(call, repo, number) {
             return null;
         }
     };
-    await record("getBitbucketRepoPullRequest", {}, { fields: PR_FIELDS });
+    const pr = await record("getBitbucketRepoPullRequest", {}, { fields: PR_FIELDS });
+    // Whether the pull request's own pipelines are found.
+    out.pipelinesOfCommit = await pipelinesOf(call, repo, hash(pr && pr.source), branch(pr && pr.source))
+        .then(({ pipelines, exact }) => ({ found: pipelines.length, exact }), () => "failed");
     const comments = await record("listBitbucketRepoPullRequestComments", { pagelen: PAGE, page: 1 }, { fields: COMMENT_FIELDS });
     out.comments = comments && { size: Number(comments.size), received: (comments.values || []).length };
     const code = (v) => typeof v === "boolean" || (typeof v === "string" && /^\w+$/.test(v)) ? v : undefined;

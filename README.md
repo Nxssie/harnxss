@@ -1,8 +1,9 @@
 # harnxss — Nxssie AI-Hub
 
 Centralized, self-owned configuration for my AI coding tools. This repo is the **single source of
-truth**: one canonical `AGENTS.md`, my skills, my commands, and each tool's config live here, and an
-installer symlinks them into the **global** config location of every tool. Clone on a new machine,
+truth**: one canonical `AGENTS.md`, my skills, my commands, and each tool's config live here, and
+`hn` (a small CLI in `cli/`) symlinks them into the **global** config location of every tool, all
+at once or one component at a time. Clone on a new machine,
 run the installer, and Claude Code / OpenCode / Codex are all configured identically.
 
 > Philosophy: one versioned repo holds the real files; the symlinks point *out* into
@@ -20,7 +21,9 @@ agents/modules/       per-stack convention references (opt-in)
 profile/              languages & methodologies — skills.yaml (machine) + PROFILE.md (human)
 tools/<tool>/         each tool's config, with secrets externalized
 shell/secrets.fish.example   template for real env-var secrets
-install.sh            idempotent symlink installer
+harnxss.toml          ★ every installable component and where it goes
+cli/                  hn, the installer CLI (Blood)
+install.sh            bootstrap: gets the repo and hn, then `hn install --all`
 ```
 
 ## Install
@@ -55,18 +58,34 @@ exec fish
 The installer only touches tools that are present, backs up any existing real file to
 `<file>.bak.<epoch>`, and is safe to re-run.
 
-## Symlink map
+`hn` comes from the latest GitHub release (`hn-v*` tags, built by `.github/workflows/hn-release.yml`).
+With [Blood](https://github.com/anomalyco/blood) installed and a persistent clone, `install.sh`
+builds it from `cli/` instead. It lands in `~/.local/bin/hn`.
 
-| Source (this repo)              | Target                              |
-|---------------------------------|-------------------------------------|
-| `agents/AGENTS.md`              | `~/.config/opencode/AGENTS.md`       |
-| `agents/AGENTS.md`              | `~/.claude/CLAUDE.md` (Claude has no AGENTS.md) |
-| `tools/claude/settings.json`    | `~/.claude/settings.json`            |
-| `tools/opencode/opencode.json`  | `~/.config/opencode/opencode.json`   |
-| `tools/mise/config.toml`        | `~/.config/mise/config.toml` (if present) |
-| `tools/rbw/rbw-agent.service`   | `~/.config/systemd/user/rbw-agent.service` (enabled; if rbw + systemd) |
-| `agents/skills/<name>`          | `~/.claude/skills/`, `~/.config/opencode/skill/`, `~/.agents/skills/` |
-| `agents/commands/<name>.md`     | `~/.claude/commands/`, `~/.config/opencode/command/` |
+## hn
+
+```sh
+hn list                      # every component and where it stands (alias: ls)
+hn install git-pr            # one component, by name...
+hn install skill/teach       # ...or by id...
+hn install skill config      # ...or a whole group
+hn install --all             # everything (what install.sh runs)
+hn remove opencode-agent     # removes links into the repo; local copies need --force
+hn install --dry-run --all   # show what would change
+```
+
+`hn` reads the repo at `$HARNXSS_DIR`, else the clone around the current directory, else the one it
+last installed from. Components are declared in `harnxss.toml`: a `[component.KEY]` with `source` is
+one component; one with `each = "agents/skills/*"` becomes one component per entry (`skill/commit`,
+...). New skills, commands, agents and plugins are picked up without touching the manifest.
+
+## What goes where
+
+`harnxss.toml` is the map. In short: skills go to `~/.claude/skills/`, `~/.config/opencode/skill/`
+and `~/.agents/skills/`; commands to `~/.claude/commands/` and `~/.config/opencode/command/`;
+OpenCode agents to `~/.config/opencode/agents/`; desktop plugins to every
+`~/.local/share/rune-opencode*/plugins/`; `AGENTS.md` is seeded as `~/.config/opencode/AGENTS.md` and
+`~/.claude/CLAUDE.md`; plus tool configs, fish files and the `ssh-agent` / `rbw-agent` user units.
 
 Only individual files/subdirs are linked — never the whole `~/.claude/` dir (it also holds runtime
 state and credentials).
@@ -82,17 +101,18 @@ only in `~/.config/fish/conf.d/secrets.fish` (gitignored, auto-sourced by fish).
 ## Adding a skill / command
 1. Create `agents/skills/<name>/SKILL.md` (YAML frontmatter: `name`, `description` + markdown body)
    or `agents/commands/<name>.md`.
-2. Re-run `sh install.sh`. It symlinks the new resource into every present tool.
+2. Run `hn install skill/<name>` (or `hn install --all`). It symlinks the new resource into every
+   present tool.
 
 ## Known caveats
 - **Claude `settings.json` is copied, not symlinked** — Claude rewrites its settings at runtime
   (model, effort level, changelog marker), which would clobber the versioned hub file. The
   installer seeds it from the hub on first run; the tool owns the local copy after that.
   Deliberate config changes go into `tools/<tool>/settings.json` and land after deleting the local
-  copy (or `.bak.<epoch>` it) and re-running `sh install.sh`.
+  copy (or `.bak.<epoch>` it) and re-running `hn install claude-settings`.
 - **Claude #25367** — a symlinked skill may log a cosmetic "Unknown skill" warning but still runs.
 - **OpenCode #18848** — symlinked skills aren't discovered inside a git-worktree sandbox session.
 - Env vars must be exported in the shell that **launches** the tool. fish loads `conf.d/*.fish`
   automatically; a GUI launcher that doesn't source fish would leave them empty.
-- **Ephemeral (`curl | sh`) installs don't get the `hn` TUI command** — it needs a persistent path
-  to run `bun` against, which an ephemeral install deliberately doesn't leave behind.
+- **Ephemeral (`curl | sh`) installs don't keep `hn`** — it runs from the temp dir and goes with it,
+  since an ephemeral install deliberately leaves nothing behind.

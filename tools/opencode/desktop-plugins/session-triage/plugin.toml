@@ -1,14 +1,23 @@
 id = "session-triage"
 name = "Session triage"
-version = "0.1.0"
+version = "0.3.1"
 contract = "1.15"
-description = "A sidebar section that sorts sessions by project into stalled (waiting on you), done (finished, not yet opened) and working"
+description = "A Needs you tray in the sidebar: sessions waiting on you, failed or finished and not yet opened, by project. Can archive sessions left quiet for some days"
 entry = "init.js"
+capabilities = ["server-write"]
 
 [[stores]]
 name = "pending"
 scope = "global"
 
 [[stores]]
-name = "show-working"
+name = "archive-days"
+scope = "global"
+
+[[stores]]
+name = "archived-at"
+scope = "global"
+
+[[stores]]
+name = "last-sweep"
 scope = "global"

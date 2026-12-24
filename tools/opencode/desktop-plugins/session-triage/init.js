@@ -1,28 +1,40 @@
-// Session triage: a sidebar section that sorts sessions into what needs you and what doesn't.
+// Session triage: a "Needs you" tray in the sidebar, above Projects, grouped by project.
 //
-// - Stalled: waiting on you for a permission or an answer, or failed while you weren't looking.
-// - Done: finished while you weren't looking, and not opened since. Opening one clears it.
-// - Working: still running. Folded by default.
+// - Waiting on you for a permission or an answer (warning).
+// - Failed while you weren't looking (red warning).
+// - Finished while you weren't looking, and not opened since (green dot).
 //
-// Each section groups its sessions by project. "While you weren't looking" means the run ended
-// when the session wasn't the one this window shows; the list of those survives restarts.
+// Opening a session clears the last two. "While you weren't looking" means the run ended when the
+// session wasn't the one this window shows; those survive restarts. With nothing pending, the tray
+// isn't drawn. Plugins can't change the app's own Projects list, so running sessions stay there.
+//
+// Settings › Plugins also offers auto-archive (off by default): once an hour, sessions with no
+// activity for some days are archived, except the ones on screen, running or in the tray.
 
 const plugin = require("@opencode/plugin");
 const ui = require("@opencode/ui");
 const T = require("./triage");
+const A = require("./archive");
 
 // Pending entries kept at most, oldest dropped first.
 const MAX_PENDING = 200;
+// Archived sessions remembered at most, oldest activity dropped first.
+const MAX_ARCHIVED = 2000;
+const SWEEP_MS = 3600000;
+// Days offered in Settings; 0 is never.
+const ARCHIVE_CHOICES = [0, 1, 3, 7, 30];
 
 module.exports = plugin.defineWindow((ctx) => {
     const Sessions = ctx.GetService("Sessions");
     const Tabs = ctx.GetService("Tabs");
     const Store = ctx.GetService("Store");
+    const Server = ctx.GetService("Server");
+    const Dialog = ctx.GetService("Dialog");
+    const Toast = ctx.GetService("Toast");
 
     const changed = ctx.CreateSignal();
     // Session key -> when its run ended, for the runs nobody saw end.
     const pending = Store.Value("pending", {});
-    const showWorking = Store.Value("show-working", false);
 
     function all() {
         return Sessions.List({ server: "*" }) || [];
@@ -75,24 +87,166 @@ module.exports = plugin.defineWindow((ctx) => {
         Tabs.Open({ server: s.serverId, sessionId: s.id });
     }
 
-    // ── Drawing ─────────────────────────────────────────────────────────────────────────────
+    // ── Auto-archive ────────────────────────────────────────────────────────────────────────
 
-    function indicator(s, section) {
-        if (section === T.WORKING) return ui.loader({ size: 12 });
-        if (section === T.STALLED) {
-            return ui.icon("warning", { size: 12, color: s.status === "error" ? "status-danger" : "status-warning" });
+    // Quiet days before archiving; 0 is off.
+    const archiveDays = Store.Value("archive-days", 0);
+    // Session id -> its activity when this archived it, so a restored one isn't archived again.
+    const archivedAt = Store.Value("archived-at", {});
+    // Shared by every window, so only one sweeps each hour.
+    const lastSweep = Store.Value("last-sweep", 0);
+    let sweeping = false;
+
+    async function candidates(days) {
+        const [roots, running] = await Promise.all([A.listRoots(Server), A.listRunning(Server)]);
+        const keep = new Set(running);
+        const seen = pending.Get();
+        for (const s of all()) {
+            if (s.serverId !== "local") continue;
+            const busy = T.statusOf(s) === "busy";
+            // A running or waiting subagent keeps its root.
+            if (busy || T.isWaiting(s)) keep.add(s.parentId || s.id);
+            if (T.reasonOf(s, seen)) keep.add(s.id);
         }
-        return ui.box({ w: 12, h: 12, align: "center", justify: "center" }, [
-            ui.box({ w: 6, h: 6, radius: 3, fill: "status-success" }),
-        ]);
+        const routed = Sessions.Routed();
+        if (routed) keep.add(routed.parentId || routed.id);
+        return A.quiet(roots, days, Date.now(), keep, archivedAt.Get());
     }
 
-    function sessionRow(view, s, section) {
+    function remember(infos) {
+        const next = Object.assign({}, archivedAt.Get());
+        for (const info of infos) next[info.id] = A.activityOf(info);
+        const ids = Object.keys(next);
+        if (ids.length > MAX_ARCHIVED) {
+            ids.sort((a, b) => next[a] - next[b]);
+            for (const id of ids.slice(0, ids.length - MAX_ARCHIVED)) delete next[id];
+        }
+        archivedAt.Set(next);
+    }
+
+    async function restore(infos) {
+        let failed = 0;
+        for (const info of infos) if (!(await A.setArchived(Server, info.id, false))) failed++;
+        if (failed > 0) Toast.Error("Some sessions weren't restored", `${failed} of ${infos.length} failed`);
+    }
+
+    const count = (n) => `${n} session${n === 1 ? "" : "s"}`;
+
+    async function archive(infos, days) {
+        const gone = [];
+        for (const info of infos) {
+            if (archiveDays.Get() !== days) break; // changed or turned off meanwhile
+            if (await A.setArchived(Server, info.id, true)) gone.push(info);
+        }
+        if (gone.length === 0) return;
+        remember(gone);
+        Toast.Show({
+            title: `Archived ${count(gone.length)}`,
+            description: `No activity for ${days} day${days === 1 ? "" : "s"}`,
+            duration: 15,
+            actions: [{ label: "Undo", variant: "secondary", run: () => { task.spawn(() => restore(gone)); } }],
+        });
+    }
+
+    async function sweep() {
+        const days = archiveDays.Get();
+        if (sweeping || !(days > 0) || Date.now() - lastSweep.Get() < SWEEP_MS) return;
+        sweeping = true;
+        lastSweep.Set(Date.now());
+        try {
+            await archive(await candidates(days), days);
+        } catch (e) {
+            console.warn("auto-archive:", String(e)); // the next sweep tries again
+        } finally {
+            sweeping = false;
+        }
+    }
+
+    // Turning it on (or changing the days) says how many sessions go now, and asks.
+    async function chooseDays(days) {
+        if (days === archiveDays.Get() || sweeping) return;
+        if (days === 0) {
+            archiveDays.Set(0);
+            return;
+        }
+        sweeping = true;
+        try {
+            const infos = await candidates(days);
+            const ok = infos.length === 0 || await Dialog.ConfirmAsync({
+                title: `Archive ${count(infos.length)} now?`,
+                body: `They have had no activity for ${days} day${days === 1 ? "" : "s"}. From now on this runs by itself every hour. Archived sessions aren't deleted: you can restore them.`,
+                confirmLabel: "Archive",
+            });
+            if (!ok) return;
+            archiveDays.Set(days);
+            lastSweep.Set(Date.now());
+            await archive(infos, days);
+        } catch (e) {
+            Toast.Error("Couldn't set up auto-archive", String(e));
+        } finally {
+            sweeping = false;
+        }
+    }
+
+    task.spawn(async () => {
+        while (!task.signal.aborted) {
+            await task.wait(60);
+            await sweep();
+        }
+    });
+
+    ctx.AddSetting({
+        id: "archive-days",
+        title: "Auto-archive sessions",
+        description: "Archive sessions with no activity for this long. The one on screen, running ones and those that need you stay",
+        keywords: "archive old sessions days clean",
+        // Buttons, not `ui.select`: its list doesn't show in this page.
+        render: (view) => {
+            const current = archiveDays.Get();
+            return ui.row({ key: "triage-archive-days", role: "group", label: "Auto-archive after", gap: 2, align: "center" },
+                ARCHIVE_CHOICES.map((days) => ui.row(
+                    {
+                        key: `triage-archive-days-${days}`,
+                        role: "button",
+                        label: (days === 0 ? "Never" : `${days} day${days === 1 ? "" : "s"}`) + (days === current ? ", selected" : ""),
+                        h: 24,
+                        px: 8,
+                        align: "center",
+                        radius: 6,
+                        fill: days === current ? "surface-press" : undefined,
+                        hover: "surface-hover",
+                        press: "surface-press",
+                        cursor: "pointer",
+                        onPress: view.Handler(() => { task.spawn(() => chooseDays(days)); }),
+                    },
+                    [ui.text(days === 0 ? "Never" : `${days}d`, {
+                        size: 13,
+                        color: days === current ? "text-chrome" : "text-weak",
+                        noWrap: true,
+                    })]
+                )));
+        },
+    });
+
+    // ── Drawing ─────────────────────────────────────────────────────────────────────────────
+
+    function indicator(reason) {
+        if (reason === T.DONE) {
+            return ui.box({ w: 12, h: 12, align: "center", justify: "center" }, [
+                ui.box({ w: 6, h: 6, radius: 3, fill: "status-success" }),
+            ]);
+        }
+        return ui.icon("warning", { size: 12, color: reason === T.FAILED ? "status-danger" : "status-warning" });
+    }
+
+    function sessionRow(view, item) {
+        const s = item.session;
+        const title = s.title || "Untitled";
         return ui.row(
             {
-                key: `triage-${section}-${T.keyOf(s)}`,
+                key: `triage-${T.keyOf(s)}`,
                 role: "button",
-                label: s.title || "Untitled",
+                label: `${title}, ${item.reason}`,
                 w: "full",
                 h: 28,
                 pl: 20,
@@ -106,61 +260,19 @@ module.exports = plugin.defineWindow((ctx) => {
                 onPress: view.Handler(() => open(s)),
             },
             [
-                indicator(s, section),
-                ui.text(s.title || "Untitled", { size: 13, color: "text-chrome", truncate: true, grow: 1, shrink: true }),
+                indicator(item.reason),
+                ui.text(title, { size: 13, color: "text-chrome", truncate: true, grow: 1, shrink: true }),
             ]
         );
     }
 
-    function groupRows(view, sessions, section) {
-        const rows = [];
-        for (const g of T.groupByProject(sessions)) {
-            rows.push(ui.text(g.label, {
-                key: `triage-${section}-group-${g.key}`,
-                size: 11,
-                color: "text-weaker",
-                truncate: true,
-                pl: 8,
-                pt: 4,
-            }));
-            for (const s of g.sessions) rows.push(sessionRow(view, s, section));
-        }
-        return rows;
-    }
-
-    function header(view, key, title, count, opts) {
-        const o = opts || {};
+    // Drops what is only unseen; a session waiting for an answer stays until it gets one.
+    function clearButton(view, unseen) {
         return ui.row(
             {
-                key,
-                role: o.onPress ? "button" : undefined,
-                label: o.onPress ? title : undefined,
-                w: "full",
-                h: 24,
-                px: 8,
-                gap: 6,
-                align: "center",
-                radius: 6,
-                hover: o.onPress ? "surface-hover" : undefined,
-                cursor: o.onPress ? "pointer" : "default",
-                onPress: o.onPress ? view.Handler(o.onPress) : undefined,
-            },
-            [
-                o.chevron ? ui.icon(o.chevron, { size: 12, color: "icon-weaker" }) : null,
-                ui.text(title, { size: 11, weight: "semibold", color: o.color || "text-weak" }),
-                ui.text(String(count), { size: 11, color: "text-weaker", tabular: true }),
-                ui.box({ grow: 1 }),
-                o.action || null,
-            ]
-        );
-    }
-
-    function clearDone(view, done) {
-        return ui.row(
-            {
-                key: "triage-done-clear",
+                key: "triage-clear",
                 role: "button",
-                label: "Clear done",
+                label: "Clear finished sessions",
                 h: 20,
                 px: 6,
                 align: "center",
@@ -170,7 +282,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 cursor: "pointer",
                 onPress: view.Handler(() => {
                     const next = Object.assign({}, pending.Get());
-                    for (const s of done) delete next[T.keyOf(s)];
+                    for (const item of unseen) delete next[T.keyOf(item.session)];
                     pending.Set(next);
                 }),
             },
@@ -179,35 +291,29 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     function build(view) {
-        const p = pending.Get();
-        const by = { [T.STALLED]: [], [T.DONE]: [], [T.WORKING]: [] };
-        for (const s of all()) {
-            const section = T.sectionOf(s, p);
-            if (section) by[section].push(s);
-        }
-        const stalled = by[T.STALLED];
-        const done = by[T.DONE];
-        const working = by[T.WORKING];
-        const open = showWorking.Get();
+        const groups = T.trayOf(all(), pending.Get());
+        if (groups.length === 0) return null;
+        const items = groups.flatMap((g) => g.items);
+        const unseen = items.filter((item) => item.reason !== T.WAITING);
 
-        const rows = [];
-        if (stalled.length > 0) {
-            rows.push(header(view, "triage-stalled", "Stalled", stalled.length, { color: "status-danger" }));
-            rows.push(...groupRows(view, stalled, T.STALLED));
-        }
-        if (done.length > 0) {
-            rows.push(header(view, "triage-done", "Done", done.length, { action: clearDone(view, done) }));
-            rows.push(...groupRows(view, done, T.DONE));
-        }
-        if (stalled.length === 0 && done.length === 0) {
-            rows.push(ui.text("Nothing waiting on you", { key: "triage-empty", size: 12, color: "text-weaker", px: 8, py: 4 }));
-        }
-        if (working.length > 0) {
-            rows.push(header(view, "triage-working", "Working", working.length, {
-                chevron: open ? "chevron-down" : "chevron-right",
-                onPress: () => showWorking.Set(!open),
+        const rows = [
+            ui.row({ key: "triage-header", w: "full", h: 24, px: 8, gap: 6, align: "center" }, [
+                ui.text("Needs you", { size: 13, color: "text-weak" }),
+                ui.text(String(items.length), { size: 11, color: "text-weaker", tabular: true }),
+                ui.box({ grow: 1 }),
+                unseen.length > 0 ? clearButton(view, unseen) : null,
+            ]),
+        ];
+        for (const g of groups) {
+            rows.push(ui.text(g.label, {
+                key: `triage-group-${g.key}`,
+                size: 11,
+                color: "text-weaker",
+                truncate: true,
+                pl: 8,
+                pt: 4,
             }));
-            if (open) rows.push(...groupRows(view, working, T.WORKING));
+            for (const item of g.items) rows.push(sessionRow(view, item));
         }
         return ui.col({ key: "triage", w: "full", gap: 1, py: 4 }, rows);
     }
@@ -216,6 +322,6 @@ module.exports = plugin.defineWindow((ctx) => {
         id: "triage",
         at: "sidebar.section",
         render: (view) =>
-            view.Memo("triage", `${changed.Version()}:${pending.Version()}:${showWorking.Version()}`, () => build(view)),
+            view.Memo("triage", `${changed.Version()}:${pending.Version()}`, () => build(view)),
     });
 });

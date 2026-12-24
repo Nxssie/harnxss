@@ -1,8 +1,10 @@
-// Pure rules for sorting sessions: which section each goes in, and how they group by project.
+// Pure rules for the tray: which sessions need the user and why, and how they group by project.
 
-const STALLED = "stalled";
+// Why a session is in the tray, most urgent first.
+const WAITING = "waiting";
+const FAILED = "failed";
 const DONE = "done";
-const WORKING = "working";
+const URGENCY = [WAITING, FAILED, DONE];
 
 // A session's key across servers.
 function keyOf(s) {
@@ -18,14 +20,13 @@ function isWaiting(s) {
     return s.status === "waiting-permission" || s.status === "waiting-question";
 }
 
-// The section `s` belongs in, or null for none. `pending` holds the sessions that finished
-// (or failed) while nobody was looking at them.
-function sectionOf(s, pending) {
+// Why `s` needs the user, or null when it doesn't. `pending` holds the sessions that finished (or
+// failed) while nobody was looking at them.
+function reasonOf(s, pending) {
     if (s.parentId) return null; // a subagent's session shows through its parent
-    if (isWaiting(s)) return STALLED;
-    if (isWorking(s)) return WORKING;
-    if (pending[keyOf(s)] == null) return null;
-    return s.status === "error" ? STALLED : DONE;
+    if (isWaiting(s)) return WAITING;
+    if (isWorking(s) || pending[keyOf(s)] == null) return null;
+    return s.status === "error" ? FAILED : DONE;
 }
 
 // Whether going from `before` to `now` is a run ending: busy or waiting, then idle or failed.
@@ -44,23 +45,29 @@ function baseName(path) {
     return parts.length ? parts[parts.length - 1] : path || "?";
 }
 
-// Sessions of one section grouped by project (or folder), groups and sessions newest first.
-function groupByProject(sessions) {
+// The tray: `{ session, reason }` items grouped by project (or folder). Groups go newest first;
+// inside one, the most urgent first, then the newest.
+function trayOf(sessions, pending) {
     const groups = new Map();
-    for (const s of sessions) {
-        const key = s.projectId || s.directory || "";
+    for (const session of sessions) {
+        const reason = reasonOf(session, pending);
+        if (!reason) continue;
+        const key = `${session.serverId}:${session.projectId || session.directory || ""}`;
         let g = groups.get(key);
         if (!g) {
-            g = { key, label: baseName(s.directory), sessions: [], latest: 0 };
+            g = { key, label: baseName(session.directory), items: [], latest: 0 };
             groups.set(key, g);
         }
-        g.sessions.push(s);
-        g.latest = Math.max(g.latest, s.updated || 0);
+        g.items.push({ session, reason });
+        g.latest = Math.max(g.latest, session.updated || 0);
     }
     const out = Array.from(groups.values());
-    for (const g of out) g.sessions.sort((a, b) => (b.updated || 0) - (a.updated || 0));
+    for (const g of out) {
+        g.items.sort((a, b) =>
+            URGENCY.indexOf(a.reason) - URGENCY.indexOf(b.reason) || (b.session.updated || 0) - (a.session.updated || 0));
+    }
     out.sort((a, b) => b.latest - a.latest);
     return out;
 }
 
-module.exports = { STALLED, DONE, WORKING, keyOf, sectionOf, finished, statusOf, groupByProject, baseName };
+module.exports = { WAITING, FAILED, DONE, keyOf, isWaiting, reasonOf, finished, statusOf, trayOf, baseName };

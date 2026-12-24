@@ -1,0 +1,149 @@
+namespace hn
+
+/// One installable unit, with its paths filled in.
+pub struct Component {
+    /// `KEY` for a single component, `KEY/NAME` for one found by `each`.
+    pub id: str
+    pub name: str
+    /// The selector that picks this component with its siblings: the spec key for `each`,
+    /// else the spec's `group`.
+    pub group: str
+    pub about: str
+    /// Absolute path in the repository, `""` for a component with no files.
+    pub source: str
+    pub mode: Mode
+    /// Paths may still start with `~` and hold a `*` segment.
+    pub targets: Vec<Target>
+    pub programs: Vec<str>
+    pub check: Vec<str>
+    pub status: Vec<str>
+    pub run: Vec<Vec<str>>
+    pub undo: Vec<Vec<str>>
+}
+
+/// Every component the manifest names, in manifest order; `each` entries are sorted by name.
+pub fn components(m: Manifest, repo: str) -> Vec<Component> needs { std.sys.Fs } {
+    let out: Vec<Component> = []
+    for s in m.specs {
+        if s.each == "" {
+            let source = if s.source == "" { "" } else { std.path.join(repo, s.source) }
+            out.push(component(s, s.key.clone(), source, false))
+            continue
+        }
+        let suffix = strip_suffix_of(s.each)
+        for path in glob(std.path.join(repo, s.each)) {
+            if s.marker != "" && !exists(std.path.join(path, s.marker)) { continue }
+            let file = base_name(path)
+            let name = if suffix != "" && file.ends_with(suffix) { file[0..file.len() - suffix.len()].clone() } else { file.clone() }
+            out.push(component(s, name, path.clone(), true))
+        }
+    }
+    out
+}
+
+/// `name` and `source` of one component of `s`; `found` when `each` found it.
+priv fn component(s: Spec, move name: str, move source: str, found: bool) -> Component {
+    let id = if found { "${s.key}/$name" } else { s.key.clone() }
+    let group = if found { s.key.clone() } else { s.group.clone() }
+    let file = if source == "" { "" } else { base_name(source) }
+    let targets: Vec<Target> = []
+    for t in s.targets {
+        targets.push(Target { path: t.path.replace("{name}", name).replace("{file}", file), tool: t.tool.clone() })
+    }
+    Component {
+        id,
+        name,
+        group,
+        about: s.about.clone(),
+        source,
+        mode: s.mode,
+        targets,
+        programs: s.programs.clone(),
+        check: s.check.clone(),
+        status: s.status.clone(),
+        run: s.run.clone(),
+        undo: s.undo.clone(),
+    }
+}
+
+/// What `each` strips from a file name to name the component: `.md` for `dir/*.md`.
+priv fn strip_suffix_of(pattern: str) -> str {
+    let last = base_name(pattern)
+    let star = last.find("*") ?? return ""
+    let rest: view str = last[star + 1..]
+    if rest.contains("*") { "" } else { rest.to_owned() }
+}
+
+/// The last segment of `path`.
+pub fn base_name(path: str) -> str {
+    std.path.file_name_in(std.path.host_flavor(), path) ?? path.clone()
+}
+
+/// Whether `path` exists, following symlinks; an unreadable path counts as absent.
+pub fn exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+/// `~` and `~/...` under `home`.
+pub fn expand_home(path: str, home: str) -> str {
+    if path == "~" { return home.clone() }
+    if path.starts_with("~/") {
+        let rest: str = path[2..].clone()
+        return std.path.join(home, rest)
+    }
+    path.clone()
+}
+
+/// Whether `name` matches `pattern`, where each `*` matches any run of characters.
+pub fn wildcard(pattern: str, name: str) -> bool {
+    let parts = pattern.split("*")
+    if parts.len() == 1 { return pattern == name }
+    let first = parts[0].clone()
+    let last = parts[parts.len() - 1].clone()
+    if name.len() < first.len() + last.len() { return false }
+    if !name.starts_with(first) || !name.ends_with(last) { return false }
+    let end = name.len() - last.len()
+    loop (i: u64 = 1, at: u64 = first.len()) {
+        if i + 1 >= parts.len() { break true }
+        let p = parts[i].clone()
+        let hay: view str = name[at..end]
+        let found = hay.find(p) ?? return false
+        continue(i + 1, at + found + p.len())
+    }
+}
+
+/// The existing paths an absolute `pattern` names, `*` matching within one segment and never a
+/// hidden entry. Sorted within each wildcard segment.
+pub fn glob(pattern: str) -> Vec<str> needs { std.sys.Fs } {
+    let segs: Vec<str> = []
+    for s in pattern.split("/") {
+        if s != "" { segs.push(s.clone()) }
+    }
+    let out: Vec<str> = []
+    expand(segs, 0, "", mut out)
+    out
+}
+
+priv fn expand(segs: Vec<str>, i: u64, prefix: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    if i == segs.len() {
+        if prefix != "" && exists(prefix) { out.push(prefix.clone()) }
+        return
+    }
+    let seg = segs[i].clone()
+    if !seg.contains("*") {
+        expand(segs, i + 1, "$prefix/$seg", mut out)
+        return
+    }
+    let dir = if prefix == "" { "/" } else { prefix.clone() }
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return,
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        if !e.name.starts_with(".") && wildcard(seg, e.name) { names.push(e.name.clone()) }
+    }
+    names.sort()
+    for n in names {
+        expand(segs, i + 1, "$prefix/$n", mut out)
+    }
+}

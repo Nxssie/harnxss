@@ -1,0 +1,190 @@
+namespace hn
+
+/// Installs and removes harnxss components: skills, commands, agents, plugins and tool configs.
+@derive(cli.Command)
+@cli.Command(name: "hn", after_help: "A selector is a component id (skill/commit), a name (commit) or a group (skill).\nThe repository is $$HARNXSS_DIR, else the one around the current directory, else the last one installed from.")
+pub enum Hn {
+    @cli.Command(help: "List components and where they stand", alias: "ls")
+    List {
+        @cli.Command(positional: true, help: "Only these (default: all)", value_name: "SELECTOR")
+        select: Vec<str>,
+    },
+    @cli.Command(help: "Install components")
+    Install {
+        @cli.Command(help: "Install every component")
+        all: bool,
+        @cli.Command(help: "Copy instead of linking (for a repository that won't stay on disk)")
+        copy: bool,
+        @cli.Command(long: "dry-run", help: "Print what would change, change nothing")
+        dry_run: bool,
+        @cli.Command(positional: true, help: "What to install", value_name: "SELECTOR")
+        select: Vec<str>,
+    },
+    @cli.Command(help: "Remove components (links into the repository; copies with --force)")
+    Remove {
+        @cli.Command(help: "Also remove local copies")
+        force: bool,
+        @cli.Command(long: "dry-run", help: "Print what would change, change nothing")
+        dry_run: bool,
+        @cli.Command(positional: true, help: "What to remove", value_name: "SELECTOR")
+        select: Vec<str>,
+    },
+    @cli.Command(help: "Print the repository hn reads")
+    Repo {},
+}
+
+/// A refusal worded for the user.
+@derive(Show)
+pub struct Refusal {
+    pub message: str
+}
+
+const MANIFEST: str = "harnxss.toml"
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    try {
+        let cmd = cli.parse<Hn>(std.os.args())?
+        exec(cmd)?
+        0
+    } catch {
+        Refusal { message } => { std.sys.Stdio.eprintln("hn: $message"); 1 },
+        ManifestError { message } => { std.sys.Stdio.eprintln("hn: $message"); 1 },
+        StepError { message } => { std.sys.Stdio.eprintln("hn: $message"); 1 },
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("hn: cannot read or write $path"); 1 },
+        u => cli.report(u),
+    }
+}
+
+priv fn exec(cmd: Hn) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { Refusal, ManifestError, StepError, std.sys.IoError } {
+    let home = std.sys.Env.var("HOME") ?? fail Refusal { message: "HOME is not set" }
+    let repo = find_repo(home)?
+    if cmd is .Repo {} {
+        std.sys.Stdio.write_out("$repo\n")?
+        return
+    }
+    let text = std.sys.Fs.read_text(std.path.join(repo, MANIFEST)) catch {
+        std.sys.IoError { .. } => fail Refusal { message: "cannot read $repo/$MANIFEST" },
+        std.Malformed { .. } => fail Refusal { message: "$repo/$MANIFEST is not UTF-8" },
+    }
+    let m = parse_manifest(text)?
+    let path_dirs = (std.sys.Env.var("PATH") ?? "").split(":")
+    let ctx = Ctx { home: home.clone(), present: present_tools(m, home, path_dirs), path_dirs }
+    let cs = components(m, repo)
+    match cmd {
+        .List { select } => {
+            let picked = if select.len() == 0 { all_of(cs) } else { pick(cs, select)? }
+            std.sys.Stdio.write_out(listing(cs, picked, ctx))?
+        },
+        .Install { all, copy, dry_run, select } => {
+            if all == (select.len() > 0) {
+                fail Refusal { message: "name what to install, or pass --all" }
+            }
+            let picked = if all { all_of(cs) } else { pick(cs, select)? }
+            let stamp = run(["date", "+%s"]) catch {
+                std.sys.IoError { .. } => fail Refusal { message: "cannot run date" },
+                std.sys.Nonzero { .. } => fail Refusal { message: "cannot run date" },
+            }
+            let c2 = Ctx { dry_run, copy, stamp: stamp.stdout.trim(), ..ctx }
+            for i in picked {
+                std.sys.Stdio.write_out(install(cs[i], c2)?)?
+            }
+            if !copy && !dry_run { remember(home, repo)? }
+        },
+        .Remove { force, dry_run, select } => {
+            if select.len() == 0 { fail Refusal { message: "name what to remove" } }
+            let picked = pick(cs, select)?
+            let c2 = Ctx { dry_run, force, ..ctx }
+            for i in picked {
+                std.sys.Stdio.write_out(remove(cs[i], c2)?)?
+            }
+        },
+        .Repo {} => {},
+    }
+}
+
+/// Where `hn` keeps the repository it last installed from.
+priv fn memo_path(home: str) -> str {
+    std.path.join(home, ".config/harnxss/repo")
+}
+
+priv fn remember(home: str, repo: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let memo = memo_path(home)
+    let old = std.sys.Fs.read_text(memo) ?? ""
+    if old.trim() == repo { return }
+    std.sys.Fs.make_dir_all(std.path.parent(memo) ?? home.clone())?
+    std.sys.write_text(memo, "$repo\n")?
+}
+
+/// The repository to read: `$HARNXSS_DIR`, else the nearest directory above the current one
+/// holding `harnxss.toml`, else the one recorded at the last install.
+pub fn find_repo(home: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Refusal } {
+    if std.sys.Env.var("HARNXSS_DIR") is .Some(d) && d != "" {
+        let dir = expand_home(d, home)
+        if exists(std.path.join(dir, MANIFEST)) { return dir }
+        fail Refusal { message: "HARNXSS_DIR is $dir, which has no $MANIFEST" }
+    }
+    if std.sys.Env.var("PWD") is .Some(cwd) {
+        let found = loop (dir: str = cwd.clone()) {
+            if dir == "" { break "" }
+            if exists(std.path.join(dir, MANIFEST)) { break dir }
+            if dir == "/" { break "" }
+            continue(std.path.parent(dir) ?? "")
+        }
+        if found != "" { return found }
+    }
+    let memo = std.sys.Fs.read_text(memo_path(home)) ?? ""
+    let dir = memo.trim()
+    if dir != "" && exists(std.path.join(dir, MANIFEST)) { return dir }
+    fail Refusal { message: "no harnxss repository found: set HARNXSS_DIR or run hn inside a clone" }
+}
+
+priv fn all_of(cs: Vec<Component>) -> Vec<u64> {
+    [i for i in 0..cs.len()]
+}
+
+/// The components `sel` names, in manifest order. Each selector is an id, else a name, else a
+/// group; a name shared by several components is refused.
+pub fn pick(cs: Vec<Component>, sel: Vec<str>) -> Vec<u64> fails { Refusal } {
+    let hit: Vec<bool> = [false for _ in 0..cs.len()]
+    for s in sel {
+        let by_id = [i for i in 0..cs.len() if cs[i].id == s]
+        let by_name = [i for i in 0..cs.len() if cs[i].name == s]
+        let by_group = [i for i in 0..cs.len() if cs[i].group == s]
+        let chosen = if by_id.len() > 0 {
+            by_id
+        } else if by_name.len() > 1 {
+            let ids = [cs[i].id.clone() for i in by_name]
+            fail Refusal { message: "`$s` names ${std.text.join(ids, ", ")}; pick one" }
+        } else if by_name.len() == 1 {
+            by_name
+        } else if by_group.len() > 0 {
+            by_group
+        } else {
+            fail Refusal { message: "no component `$s` (see `hn list`)" }
+        }
+        for i in chosen { hit[i] = true }
+    }
+    [i for i in 0..cs.len() if hit[i]]
+}
+
+/// The `hn list` table: id, state and detail, one component per line.
+pub fn listing(cs: Vec<Component>, picked: Vec<u64>, ctx: Ctx) -> str needs { std.sys.Fs, std.sys.Process } {
+    let width = loop (k: u64 = 0, w: u64 = 0) {
+        if k == picked.len() { break w }
+        continue(k + 1, std.num.max(w, cs[picked[k]].id.len()))
+    }
+    let out = ""
+    for i in picked {
+        let c = cs[i]
+        let (st, detail) = summary(c, ctx)
+        out.push(c.id)
+        for _ in c.id.len()..width + 2 { out.push(" ") }
+        out.push(st)
+        if detail != "" {
+            for _ in st.len()..11 { out.push(" ") }
+            out.push(detail)
+        }
+        out.push("\n")
+    }
+    out
+}

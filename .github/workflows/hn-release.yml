@@ -1,0 +1,67 @@
+# Builds the hn CLI (cli/) for each platform and, on an hn-v* tag, publishes the binaries and
+# their SHA256SUMS.txt as a GitHub release. install.sh downloads them from the latest release.
+name: hn release
+
+on:
+  push:
+    tags: ["hn-v*"]
+  pull_request:
+    paths: ["cli/**", "harnxss.toml", ".github/workflows/hn-release.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            host: linux-x86_64
+          - os: ubuntu-24.04-arm
+            host: linux-arm64
+          - os: macos-15
+            host: macos-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # cli/package.blood pins the toolchain; blood downloads that version on first use.
+      - name: Install Blood
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o "$RUNNER_TEMP/blood-install.sh"
+          sh "$RUNNER_TEMP/blood-install.sh"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Test
+        working-directory: cli
+        run: blood test
+
+      - name: Build
+        working-directory: cli
+        run: blood build -o "../hn-${{ matrix.host }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hn-${{ matrix.host }}
+          path: hn-${{ matrix.host }}
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/hn-v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum hn-* > SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*

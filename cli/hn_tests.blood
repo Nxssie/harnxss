@@ -1,0 +1,154 @@
+namespace hn
+
+test "wildcard matches within one segment" {
+    assert wildcard("*", "commit")
+    assert wildcard("*.md", "goal.md")
+    assert !wildcard("*.md", "goal.txt")
+    assert wildcard("rune-opencode*", "rune-opencode")
+    assert wildcard("rune-opencode*", "rune-opencode.beta")
+    assert !wildcard("rune-opencode*", "rune")
+    assert wildcard("a*b*c", "aXXbYYc")
+    assert !wildcard("a*b*c", "acb")
+    assert wildcard("plain", "plain")
+}
+
+test "expand_home fills in the home directory" {
+    assert expand_home("~/.claude/x", "/h") == "/h/.claude/x"
+    assert expand_home("~", "/h") == "/h"
+    assert expand_home("/abs", "/h") == "/abs"
+}
+
+test "parse_manifest reads tools and components in order" {
+    let m = parse_manifest("""
+        [tool.claude]
+        bins = ["claude"]
+        dirs = ["~/.claude"]
+
+        [component.cfg]
+        source = "a.json"
+        mode = "seed"
+        path = "~/a.json"
+        tool = "claude"
+
+        [component.skill]
+        each = "skills/*"
+        targets = [{ path = "~/s/{name}", tool = "claude" }, { path = "~/t/{name}" }]
+        run = [["true"]]
+        """)?
+    assert m.tools.len() == 1
+    assert m.tools[0].bins[0] == "claude"
+    assert m.specs.len() == 2
+    assert m.specs[0].key == "cfg"
+    assert m.specs[0].mode == Mode.Seed
+    assert m.specs[0].targets[0].tool == "claude"
+    assert m.specs[1].targets.len() == 2
+    assert m.specs[1].run[0][0] == "true"
+}
+
+test "parse_manifest refuses a bad mode" {
+    let r = try parse_manifest("[component.x]\nsource = \"a\"\npath = \"~/a\"\nmode = \"hard\"\n")
+    assert r.is_err()
+}
+
+priv fn comp(id: str, name: str, group: str) -> Component {
+    Component {
+        id: id.clone(), name: name.clone(), group: group.clone(), about: "", source: "", mode: Mode.Link,
+        targets: [], programs: [], check: [], status: [], run: [], undo: [],
+    }
+}
+
+test "pick resolves ids, names and groups" {
+    let cs: Vec<Component> = [comp("cfg", "cfg", "config"), comp("skill/commit", "commit", "skill"), comp("skill/goal", "goal", "skill"), comp("command/goal", "goal", "command")]
+    assert pick(cs, ["skill"])? == [1, 2]
+    assert pick(cs, ["commit"])? == [1]
+    assert pick(cs, ["command/goal", "cfg"])? == [0, 3]
+    assert pick(cs, ["config"])? == [0]
+    assert (try pick(cs, ["goal"])).is_err()
+    assert (try pick(cs, ["nope"])).is_err()
+}
+
+priv fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, text)?
+}
+
+test "install links, seeds and backs up; remove takes links only" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("hn")?
+        let root = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo = std.path.join(root, "repo")
+        let home = std.path.join(root, "home")
+        write(std.path.join(repo, "skills/alpha/SKILL.md"), "alpha")?
+        write(std.path.join(repo, "skills/beta/SKILL.md"), "beta")?
+        write(std.path.join(repo, "cfg.json"), "{}")?
+        write(std.path.join(home, ".tool/keep"), "")?
+        // A real file where alpha goes: install moves it aside.
+        write(std.path.join(home, ".tool/skills/alpha"), "old")?
+        let m = parse_manifest("""
+            [tool.tool]
+            dirs = ["~/.tool"]
+            [tool.absent]
+            dirs = ["~/.absent"]
+
+            [component.cfg]
+            source = "cfg.json"
+            mode = "seed"
+            path = "~/.tool/cfg.json"
+            tool = "tool"
+
+            [component.skill]
+            each = "skills/*"
+            targets = [{ path = "~/.tool/skills/{name}", tool = "tool" }, { path = "~/.absent/{name}", tool = "absent" }]
+            """)?
+        let cs = components(m, repo)
+        assert cs.len() == 3
+        assert cs[1].id == "skill/alpha"
+        let ctx = Ctx { home: home.clone(), present: present_tools(m, home, []), path_dirs: [], stamp: "1" }
+        assert ctx.present == ["tool"]
+        for c in cs { let _ = install(c, ctx)? }
+
+        let alpha = std.path.join(home, ".tool/skills/alpha")
+        assert kind_of(alpha) == .Some(std.sys.FileKind.Symlink)
+        assert state(cs[1], alpha, Mode.Link) == State.Installed
+        assert std.sys.Fs.read_text("$alpha.bak.1")? == "old"
+        assert !exists(std.path.join(home, ".absent"))
+        assert summary(cs[2], ctx).0 == "installed"
+
+        // A seeded copy is the machine's from now on: a second install keeps it.
+        let cfg = std.path.join(home, ".tool/cfg.json")
+        std.sys.write_text(cfg, "local")?
+        let log = install(cs[0], ctx)?
+        assert log.contains("keep")
+        assert std.sys.Fs.read_text(cfg)? == "local"
+
+        // Installing again changes nothing.
+        assert install(cs[1], ctx)?.contains("ok")
+
+        for c in cs { let _ = remove(c, ctx)? }
+        assert kind_of(alpha) == .None
+        assert std.sys.Fs.read_text(cfg)? == "local"
+        let _ = remove(cs[0], Ctx { force: true, ..ctx.clone() })?
+        assert kind_of(cfg) == .None
+        assert summary(cs[1], ctx).0 == "missing"
+    }
+}
+
+test "copy mode copies instead of linking, and stays put when unchanged" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("hn")?
+        let root = t.path()
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo = std.path.join(root, "repo")
+        let home = std.path.join(root, "home")
+        write(std.path.join(repo, "a/f.txt"), "x")?
+        let m = parse_manifest("[component.a]\nsource = \"a\"\npath = \"~/out/a\"\n")?
+        let cs = components(m, repo)
+        let ctx = Ctx { home: home.clone(), present: [], path_dirs: [], copy: true, stamp: "1" }
+        let _ = install(cs[0], ctx)?
+        let out = std.path.join(home, "out/a")
+        assert kind_of(out) == .Some(std.sys.FileKind.Dir)
+        assert std.sys.Fs.read_text(std.path.join(out, "f.txt"))? == "x"
+        assert install(cs[0], ctx)?.contains("ok")
+    }
+}

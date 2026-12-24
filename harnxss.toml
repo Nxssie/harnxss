@@ -1,0 +1,139 @@
+# What `hn` installs, in install order.
+#
+# A [component.KEY] is one component (`source`), or one per entry `each` matches (ids KEY/NAME,
+# and KEY selects them all). `{name}` and `{file}` in a target path are the component's name and
+# its source's file name; `~` is $HOME, and a `*` segment matches the directories that exist.
+#
+#   mode      link (default) | copy (refreshed each install) | seed (copied once, then local)
+#   targets   [{ path, tool? }]; a target whose tool is absent is skipped (or `path` + `tool`)
+#   requires  programs that must be on PATH
+#   check     a command that must succeed for the component to apply here
+#   status    a command that succeeds when installed (for components with no targets)
+#   run/undo  commands run after installing / before removing
+#   group     an extra selector for single components
+
+# A tool is present when one of `bins` is on PATH or one of `dirs` exists.
+[tool.claude]
+bins = ["claude"]
+dirs = ["~/.claude"]
+
+[tool.opencode]
+bins = ["opencode"]
+dirs = ["~/.config/opencode"]
+
+[tool.codex]
+bins = ["codex"]
+dirs = ["~/.codex"]
+
+[tool.mise]
+bins = ["mise"]
+dirs = ["~/.config/mise"]
+
+[tool.fish]
+bins = ["fish"]
+dirs = ["~/.config/fish"]
+
+# Instructions and tool configs. Seeded: tools rewrite them, and local edits stay local.
+[component.agents-md]
+about = "Canonical AGENTS.md as each tool's global instructions"
+group = "config"
+source = "agents/AGENTS.md"
+mode = "seed"
+targets = [
+  { path = "~/.config/opencode/AGENTS.md", tool = "opencode" },
+  { path = "~/.claude/CLAUDE.md", tool = "claude" },
+]
+
+[component.claude-settings]
+group = "config"
+source = "tools/claude/settings.json"
+mode = "seed"
+path = "~/.claude/settings.json"
+tool = "claude"
+
+[component.claude-statusline]
+group = "config"
+source = "tools/claude/statusline.ts"
+path = "~/.claude/statusline.ts"
+tool = "claude"
+
+[component.opencode-config]
+group = "config"
+source = "tools/opencode/opencode.json"
+mode = "seed"
+path = "~/.config/opencode/opencode.json"
+tool = "opencode"
+
+[component.mise-config]
+group = "config"
+source = "tools/mise/config.toml"
+path = "~/.config/mise/config.toml"
+tool = "mise"
+
+[component.skill]
+each = "agents/skills/*"
+targets = [
+  { path = "~/.claude/skills/{name}", tool = "claude" },
+  { path = "~/.config/opencode/skill/{name}", tool = "opencode" },
+  { path = "~/.agents/skills/{name}", tool = "codex" },
+]
+
+[component.command]
+each = "agents/commands/*.md"
+targets = [
+  { path = "~/.claude/commands/{file}", tool = "claude" },
+  { path = "~/.config/opencode/command/{file}", tool = "opencode" },
+]
+
+[component.opencode-agent]
+each = "tools/opencode/agents/*.md"
+path = "~/.config/opencode/agents/{file}"
+tool = "opencode"
+
+# OpenCode Desktop (Rune): one plugins dir per channel.
+[component.desktop-plugin]
+each = "tools/opencode/desktop-plugins/*"
+marker = "plugin.toml"
+path = "~/.local/share/rune-opencode*/plugins/{name}"
+
+[component.ssh-agent]
+about = "Persistent ssh-agent (systemd socket-activated)"
+group = "service"
+requires = ["systemctl"]
+check = ["systemctl", "--user", "cat", "ssh-agent.socket"]
+status = ["systemctl", "--user", "is-enabled", "--quiet", "ssh-agent.socket"]
+run = [["systemctl", "--user", "enable", "--now", "ssh-agent.socket"]]
+undo = [["systemctl", "--user", "disable", "--now", "ssh-agent.socket"]]
+
+# Keeps the unlocked vault alive across sessions; see the unit for why.
+[component.rbw-agent]
+group = "service"
+source = "tools/rbw/rbw-agent.service"
+path = "~/.config/systemd/user/rbw-agent.service"
+requires = ["rbw-agent", "systemctl"]
+check = ["systemctl", "--user", "show-environment"]
+run = [
+  ["systemctl", "--user", "daemon-reload"],
+  # An agent spawned on demand holds the pidfile and would block the service.
+  ["sh", "-c", "systemctl --user is-active --quiet rbw-agent.service || rbw stop-agent >/dev/null 2>&1 || true"],
+  ["systemctl", "--user", "enable", "--now", "rbw-agent.service"],
+]
+undo = [["systemctl", "--user", "disable", "--now", "rbw-agent.service"]]
+
+[component.fish-conf]
+each = "shell/conf.d/*.fish"
+path = "~/.config/fish/conf.d/{file}"
+tool = "fish"
+
+[component.fish-function]
+each = "shell/functions/*.fish"
+path = "~/.config/fish/functions/{file}"
+tool = "fish"
+
+# Never overwrites the real file: fill in your keys there, then `exec fish`.
+[component.secrets]
+group = "config"
+source = "shell/secrets.fish.example"
+mode = "seed"
+path = "~/.config/fish/conf.d/secrets.fish"
+tool = "fish"

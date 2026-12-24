@@ -1,0 +1,309 @@
+namespace hn
+
+/// What one run works with.
+pub struct Ctx {
+    pub home: str
+    /// Tools found on this machine, by name.
+    pub present: Vec<str>
+    /// The `PATH` directories, for program lookups.
+    pub path_dirs: Vec<str>
+    pub dry_run: bool = false
+    /// Copy what would be linked (a repository that won't stay on disk).
+    pub copy: bool = false
+    /// Remove local copies too.
+    pub force: bool = false
+    /// Suffix for backups of files a target replaces.
+    pub stamp: str = ""
+}
+
+/// Where one target stands.
+@derive(Copy, Eq, Show)
+pub enum State {
+    /// In place: the link points at the repository, or the copy exists.
+    Installed
+    Missing
+    /// Something else is there; installing backs it up first.
+    Other
+}
+
+/// Whether a component applies on this machine, and why not.
+pub struct Fit {
+    pub ok: bool
+    pub reason: str = ""
+}
+
+/// The tools of `m` found on this machine.
+pub fn present_tools(m: Manifest, home: str, path_dirs: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for t in m.tools {
+        let found = loop (i: u64 = 0) {
+            if i == t.bins.len() { break false }
+            if on_path(t.bins[i], path_dirs) { break true }
+            continue(i + 1)
+        }
+        let found2 = found || loop (j: u64 = 0) {
+            if j == t.dirs.len() { break false }
+            if exists(expand_home(t.dirs[j], home)) { break true }
+            continue(j + 1)
+        }
+        if found2 { out.push(t.name.clone()) }
+    }
+    out
+}
+
+/// Whether `program` is an entry in one of `dirs`.
+pub fn on_path(program: str, dirs: Vec<str>) -> bool needs { std.sys.Fs } {
+    for d in dirs {
+        if d != "" && exists(std.path.join(d, program)) { return true }
+    }
+    false
+}
+
+/// Whether `c` applies here: its programs are on `PATH` and its check passes.
+pub fn fit(c: Component, ctx: Ctx) -> Fit needs { std.sys.Fs, std.sys.Process } {
+    for p in c.programs {
+        if !on_path(p, ctx.path_dirs) { return Fit { ok: false, reason: "needs $p" } }
+    }
+    if c.check.len() > 0 && !succeeds(c.check) {
+        return Fit { ok: false, reason: "check failed: ${std.text.join(c.check, " ")}" }
+    }
+    Fit { ok: true }
+}
+
+/// The concrete target paths of `c` on this machine: `~` expanded, `*` segments matched against
+/// what exists, and targets whose tool is absent left out.
+pub fn paths(c: Component, ctx: Ctx) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for t in c.targets {
+        if t.tool != "" && !ctx.present.contains(t.tool) { continue }
+        let p = expand_home(t.path, ctx.home)
+        if !p.contains("*") {
+            out.push(p)
+            continue
+        }
+        // Expand the wildcard segments up to the last one holding `*`; the rest may not exist yet.
+        let segs = p.split("/")
+        let cut = loop (i: u64 = 0, last: u64 = 0) {
+            if i == segs.len() { break last }
+            continue(i + 1, if segs[i].contains("*") { i } else { last })
+        }
+        let head: Vec<str> = []
+        let tail: Vec<str> = []
+        for i in 0..segs.len() {
+            if i <= cut { head.push(segs[i].clone()) } else { tail.push(segs[i].clone()) }
+        }
+        let rest = std.text.join(tail, "/")
+        for base in move glob(std.text.join(head, "/")) {
+            out.push(if rest == "" { base } else { std.path.join(base, rest) })
+        }
+    }
+    out
+}
+
+/// The mode `c` installs with under `ctx`.
+pub fn mode_of(c: Component, ctx: Ctx) -> Mode {
+    if ctx.copy && c.mode == Mode.Link { Mode.Copy } else { c.mode }
+}
+
+/// Where the target at `path` stands for `c`.
+pub fn state(c: Component, path: str, mode: Mode) -> State needs { std.sys.Fs, std.sys.Process } {
+    let .Some(kind) = kind_of(path) else { return State.Missing }
+    let is_link = kind == std.sys.FileKind.Symlink
+    match mode {
+        .Link => if is_link && link_target(path) == c.source { State.Installed } else { State.Other },
+        .Copy => if is_link { State.Other } else if same_tree(c.source, path) { State.Installed } else { State.Other },
+        .Seed => if is_link { State.Other } else { State.Installed },
+    }
+}
+
+/// What kind of entry `path` is, without following a final symlink; `.None` when nothing is there.
+pub fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    .Some(st.kind)
+}
+
+/// Where the symlink at `path` points, as written.
+priv fn link_target(path: str) -> str needs { std.sys.Process } {
+    let out = run(["readlink", path.clone()]) catch {
+        std.sys.IoError { .. } => return "",
+        std.sys.Nonzero { .. } => return "",
+    }
+    out.stdout.trim()
+}
+
+/// Whether `a` and `b` hold the same files.
+priv fn same_tree(a: str, b: str) -> bool needs { std.sys.Process } {
+    succeeds(["diff", "-rq", a.clone(), b.clone()])
+}
+
+/// Runs `argv`, capturing its output.
+pub fn run(argv: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let c = std.sys.command(argv[0])
+    c.args = argv.slice(1, argv.len())
+    std.sys.Process.run(c)?
+}
+
+/// Whether `argv` runs and exits zero.
+pub fn succeeds(argv: Vec<str>) -> bool needs { std.sys.Process } {
+    let _ = run(argv) catch {
+        std.sys.IoError { .. } => return false,
+        std.sys.Nonzero { .. } => return false,
+    }
+    true
+}
+
+/// A step that failed, with what to tell the user.
+@derive(Show)
+pub struct StepError {
+    pub message: str
+}
+
+/// Runs `argv` as a step: a failure names the command and its first line of output.
+pub fn step(argv: Vec<str>) needs { std.sys.Process } fails { StepError } {
+    let shown = std.text.join(argv, " ")
+    let _ = run(argv) catch {
+        std.sys.IoError { path, .. } => fail StepError { message: "$shown: cannot run $path" },
+        std.sys.Nonzero { output } => {
+            let said = if output.stderr.trim() != "" { output.stderr.trim() } else { output.stdout.trim() }
+            let first = said.lines().get_cloned(0) ?? ""
+            fail StepError { message: "$shown: $first" }
+        },
+    }
+}
+
+/// A line of the install or remove log: a verb padded to a column, then what it touched.
+pub fn say(verb: str, what: str) -> str {
+    let pad = if verb.len() < 8 { 8 - verb.len() } else { 1 }
+    let line = "  $verb"
+    for _ in 0..pad { line.push(" ") }
+    line.push(what)
+    line.push("\n")
+    line
+}
+
+/// Places `c` on this machine; returns the log.
+pub fn install(c: Component, ctx: Ctx) -> str needs { std.sys.Fs, std.sys.Process } fails { StepError } {
+    let log = ""
+    let f = fit(c, ctx)
+    if !f.ok {
+        log.push(say("skip", "${c.id} (${f.reason})"))
+        return log
+    }
+    let mode = mode_of(c, ctx)
+    let ps = paths(c, ctx)
+    if c.targets.len() > 0 && ps.len() == 0 {
+        log.push(say("skip", "${c.id} (no target tool found)"))
+        return log
+    }
+    for p in ps {
+        log.push(place(c, p, mode, ctx)?)
+    }
+    for argv in c.run {
+        if ctx.dry_run {
+            log.push(say("would", "run ${std.text.join(argv, " ")}"))
+        } else {
+            step(argv)?
+            log.push(say("run", std.text.join(argv, " ")))
+        }
+    }
+    log
+}
+
+priv fn place(c: Component, path: str, mode: Mode, ctx: Ctx) -> str needs { std.sys.Fs, std.sys.Process } fails { StepError } {
+    let st = state(c, path, mode)
+    if st == State.Installed {
+        return if mode == Mode.Seed { say("keep", "$path (local copy)") } else { say("ok", path) }
+    }
+    let verb = match mode { .Link => "link", .Copy => "copy", .Seed => "seed" }
+    if ctx.dry_run { return say("would", "$verb $path") }
+    let log = ""
+    let parent = std.path.parent(path) ?? ""
+    if parent != "" { step(["mkdir", "-p", parent])? }
+    let .Some(kind) = kind_of(path) else {
+        put(c.source, path, mode)?
+        log.push(say(verb, path))
+        return log
+    }
+    if kind == std.sys.FileKind.Symlink {
+        step(["rm", "-f", path.clone()])?
+    } else {
+        let bak = "$path.bak.${ctx.stamp}"
+        step(["mv", path.clone(), bak.clone()])?
+        log.push(say("backup", "$path -> $bak"))
+    }
+    put(c.source, path, mode)?
+    log.push(say(verb, path))
+    log
+}
+
+priv fn put(source: str, path: str, mode: Mode) needs { std.sys.Process } fails { StepError } {
+    match mode {
+        .Link => step(["ln", "-s", source.clone(), path.clone()])?,
+        .Copy | .Seed => step(["cp", "-R", source.clone(), path.clone()])?,
+    }
+}
+
+/// Takes `c` off this machine; returns the log. Links into the repository go; copies stay unless
+/// `ctx.force`.
+pub fn remove(c: Component, ctx: Ctx) -> str needs { std.sys.Fs, std.sys.Process } fails { StepError } {
+    let log = ""
+    for argv in c.undo {
+        if !(on_path(argv[0], ctx.path_dirs) || argv[0].starts_with("/")) { continue }
+        if ctx.dry_run {
+            log.push(say("would", "run ${std.text.join(argv, " ")}"))
+        } else {
+            step(argv)?
+            log.push(say("run", std.text.join(argv, " ")))
+        }
+    }
+    let mode = mode_of(c, ctx)
+    for p in paths(c, ctx) {
+        let .Some(kind) = kind_of(p) else { continue }
+        let st = state(c, p, mode)
+        let is_ours_link = kind == std.sys.FileKind.Symlink && st == State.Installed
+        if kind == std.sys.FileKind.Symlink && !is_ours_link && c.mode == Mode.Link {
+            log.push(say("skip", "$p (links elsewhere)"))
+            continue
+        }
+        if kind != std.sys.FileKind.Symlink && !ctx.force {
+            log.push(say("keep", "$p (local copy; --force removes it)"))
+            continue
+        }
+        if ctx.dry_run {
+            log.push(say("would", "remove $p"))
+            continue
+        }
+        step(["rm", "-rf", p.clone()])?
+        log.push(say("remove", p))
+    }
+    log
+}
+
+/// One line for `hn list`: the overall state of `c` and where it goes.
+pub fn summary(c: Component, ctx: Ctx) -> (str, str) needs { std.sys.Fs, std.sys.Process } {
+    let f = fit(c, ctx)
+    if !f.ok { return ("n/a", f.reason) }
+    if c.targets.len() == 0 {
+        if c.status.len() == 0 { return ("-", "") }
+        return if succeeds(c.status) { ("installed", "") } else { ("missing", "") }
+    }
+    let ps = paths(c, ctx)
+    if ps.len() == 0 { return ("n/a", "no target tool found") }
+    let mode = mode_of(c, ctx)
+    let ok: u64 = 0
+    let other: u64 = 0
+    for p in ps {
+        match state(c, p, mode) {
+            .Installed => { ok += 1 },
+            .Other => { other += 1 },
+            .Missing => {},
+        }
+    }
+    let where = "${ps.len()} target${if ps.len() == 1 { "" } else { "s" }}"
+    if ok == ps.len() { return ("installed", where) }
+    if other > 0 { return ("differs", "$other of $where hold something else") }
+    if ok == 0 { return ("missing", where) }
+    ("partial", "$ok of $where")
+}

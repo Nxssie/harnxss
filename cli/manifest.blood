@@ -1,0 +1,178 @@
+namespace hn
+
+/// How a component reaches its target.
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    /// A symlink into the repository, so edits there show up at once.
+    Link
+    /// A copy, refreshed on every install.
+    Copy
+    /// A copy made once and then left to the machine.
+    Seed
+}
+
+/// One place a component goes, kept only when `tool` (if any) is present.
+pub struct Target {
+    pub path: str
+    pub tool: str = ""
+}
+
+/// A tool targets can wait for: present when one of `bins` is on `PATH` or one of `dirs` exists.
+pub struct Tool {
+    pub name: str
+    pub bins: Vec<str> = []
+    pub dirs: Vec<str> = []
+}
+
+/// One `[component.KEY]` table: a single component (`source`), or one per entry `each` matches.
+pub struct Spec {
+    pub key: str
+    pub about: str = ""
+    pub group: str = ""
+    /// A glob under the repository, `*` matching within one path segment.
+    pub each: str = ""
+    /// With `each`, only entries holding this file count.
+    pub marker: str = ""
+    pub source: str = ""
+    pub mode: Mode = Mode.Link
+    pub targets: Vec<Target> = []
+    /// Programs that must be on `PATH`.
+    pub programs: Vec<str> = []
+    /// A command that must succeed for the component to apply here.
+    pub check: Vec<str> = []
+    /// A command that succeeds when the component is in place (for components with no targets).
+    pub status: Vec<str> = []
+    /// Commands run after placing the targets, in order.
+    pub run: Vec<Vec<str>> = []
+    /// Commands run before removing the targets, in order.
+    pub undo: Vec<Vec<str>> = []
+}
+
+/// The whole `harnxss.toml`.
+pub struct Manifest {
+    pub tools: Vec<Tool>
+    pub specs: Vec<Spec>
+}
+
+/// Why `harnxss.toml` was refused.
+@derive(Show)
+pub struct ManifestError {
+    pub message: str
+}
+
+/// Reads a manifest from its text.
+pub fn parse_manifest(text: str) -> Manifest fails { ManifestError } {
+    let root = toml.parse(text) catch {
+        toml.Error { line, col, msg, .. } => fail ManifestError { message: "harnxss.toml:$line:$col: $msg" },
+    }
+    let tools: Vec<Tool> = []
+    if lookup(root, "tool") is .Some(t) {
+        let .Table { entries } = t else { fail ManifestError { message: "`tool` must be a table" } }
+        for e in entries {
+            let ctx = "tool.${e.key}"
+            tools.push(Tool { name: e.key.clone(), bins: strs(e.value, "bins", ctx)?, dirs: strs(e.value, "dirs", ctx)? })
+        }
+    }
+    let specs: Vec<Spec> = []
+    if lookup(root, "component") is .Some(c) {
+        let .Table { entries } = c else { fail ManifestError { message: "`component` must be a table" } }
+        for e in entries {
+            specs.push(spec_of(e.key, e.value)?)
+        }
+    }
+    Manifest { tools, specs }
+}
+
+priv fn spec_of(key: str, v: toml.Value) -> Spec fails { ManifestError } {
+    let ctx = "component.$key"
+    let .Table { .. } = v else { fail ManifestError { message: "`$ctx` must be a table" } }
+    let each = text(v, "each", ctx)?
+    let source = text(v, "source", ctx)?
+    if each != "" && source != "" {
+        fail ManifestError { message: "`$ctx` sets both `each` and `source`" }
+    }
+    let mode_text = text(v, "mode", ctx)?
+    let mode = match mode_text {
+        "" | "link" => Mode.Link,
+        "copy" => Mode.Copy,
+        "seed" => Mode.Seed,
+        _ => fail ManifestError { message: "`$ctx.mode` is `$mode_text`; expected link, copy or seed" },
+    }
+    let targets: Vec<Target> = []
+    if lookup(v, "targets") is .Some(ts) {
+        let .Array { items } = ts else { fail ManifestError { message: "`$ctx.targets` must be an array of tables" } }
+        for t in items {
+            let path = text(t, "path", "$ctx.targets")?
+            if path == "" { fail ManifestError { message: "every `$ctx.targets` entry needs a `path`" } }
+            targets.push(Target { path, tool: text(t, "tool", "$ctx.targets")? })
+        }
+    }
+    let single = text(v, "path", ctx)?
+    if single != "" {
+        targets.push(Target { path: single, tool: text(v, "tool", ctx)? })
+    }
+    if targets.len() > 0 && each == "" && source == "" {
+        fail ManifestError { message: "`$ctx` has targets but no `source` or `each`" }
+    }
+    Spec {
+        key: key.clone(),
+        about: text(v, "about", ctx)?,
+        group: text(v, "group", ctx)?,
+        each,
+        marker: text(v, "marker", ctx)?,
+        source,
+        mode,
+        targets,
+        programs: strs(v, "requires", ctx)?,
+        check: strs(v, "check", ctx)?,
+        status: strs(v, "status", ctx)?,
+        run: argvs(v, "run", ctx)?,
+        undo: argvs(v, "undo", ctx)?,
+    }
+}
+
+priv fn lookup(v: toml.Value, key: str) -> Option<toml.Value> {
+    if v is .Table { entries } {
+        for e in entries {
+            if e.key == key { return .Some(e.value.clone()) }
+        }
+    }
+    .None
+}
+
+/// The string at `key`, or `""` when it is absent.
+priv fn text(v: toml.Value, key: str, ctx: str) -> str fails { ManifestError } {
+    let .Some(x) = lookup(v, key) else { return "" }
+    let .Str { v: s } = x else { fail ManifestError { message: "`$ctx.$key` must be a string" } }
+    s
+}
+
+/// The array of strings at `key`, or none when it is absent.
+priv fn strs(v: toml.Value, key: str, ctx: str) -> Vec<str> fails { ManifestError } {
+    let out: Vec<str> = []
+    let .Some(x) = lookup(v, key) else { return out }
+    let .Array { items } = x else { fail ManifestError { message: "`$ctx.$key` must be an array of strings" } }
+    for it in items {
+        let .Str { v: s } = it else { fail ManifestError { message: "`$ctx.$key` must be an array of strings" } }
+        out.push(s.clone())
+    }
+    out
+}
+
+/// The array of commands (each an array of strings) at `key`.
+priv fn argvs(v: toml.Value, key: str, ctx: str) -> Vec<Vec<str>> fails { ManifestError } {
+    let out: Vec<Vec<str>> = []
+    let .Some(x) = lookup(v, key) else { return out }
+    let .Array { items } = x else { fail ManifestError { message: "`$ctx.$key` must be an array of commands" } }
+    for it in items {
+        let argv: Vec<str> = []
+        let .Array { items: words } = it else { fail ManifestError { message: "each `$ctx.$key` command must be an array of strings" } }
+        for w in words {
+            let .Str { v: s } = w else { fail ManifestError { message: "each `$ctx.$key` command must be an array of strings" } }
+            argv.push(s.clone())
+        }
+        if argv.len() == 0 { fail ManifestError { message: "`$ctx.$key` has an empty command" } }
+        out.push(argv)
+    }
+    out
+}

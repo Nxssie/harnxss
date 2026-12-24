@@ -1,0 +1,7 @@
+Package {
+    name: "hn"
+    version: "0.1.0"
+    entry: "hn.main"
+    toolchain: "0.0.22"
+    deps: [Dep { name: "toml", source: .Blood }]
+}

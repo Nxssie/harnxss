@@ -1,0 +1,14 @@
+id = "session-triage"
+name = "Session triage"
+version = "0.1.0"
+contract = "1.15"
+description = "A sidebar section that sorts sessions by project into stalled (waiting on you), done (finished, not yet opened) and working"
+entry = "init.js"
+
+[[stores]]
+name = "pending"
+scope = "global"
+
+[[stores]]
+name = "show-working"
+scope = "global"

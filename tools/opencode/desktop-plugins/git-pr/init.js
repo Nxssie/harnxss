@@ -1,10 +1,13 @@
 // Git & PR: a header button with the session's branch and pull request, and a card under it with
 // the branch, the pull request and its checks, the other open pull requests, commit and push, the
-// changes (uncommitted, or against the base branch) and merging.
+// changes (uncommitted, or against the base branch) and merging. A pull request opens in full in a
+// panel beside the session (pr-panel.js).
 
 const plugin = require("@opencode/plugin");
 const ui = require("@opencode/ui");
 const G = require("./git");
+const B = require("./bitbucket");
+const createPanel = require("./pr-panel");
 
 const TRIGGER = "git-pr-trigger";
 // The app's fixed anchor at the end of the session header, which header popovers hang from.
@@ -19,6 +22,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const Toast = ctx.GetService("Toast");
     const System = ctx.GetService("System");
     const Commands = ctx.GetService("Commands");
+    const Server = ctx.GetService("Server");
 
     const changed = ctx.CreateSignal();
     const run = (spec) => Process.RunAsync(spec);
@@ -45,11 +49,61 @@ module.exports = plugin.defineWindow((ctx) => {
         task.spawn(async () => {
             try {
                 f.state = await G.load(run, dir);
+                withBitbucket(f);
             } catch (e) {
                 f.state = { repo: false, error: String(e) };
             }
             f.loading = false;
             f.loadedAt = System.Now();
+            changed.Fire();
+            if (f.bitbucketWanted) loadBitbucket(dir);
+        });
+    }
+
+    // ── Bitbucket ──────────────────────────────────────────────────────────────────────────────
+
+    async function rpc(method, input) {
+        const s = Sessions.Routed();
+        if (!s) throw new Error("Open a session first");
+        const res = await Server.RpcAsync("atlassian-prs", method, Object.assign({ sessionID: s.id }, input), { directory: s.directory });
+        if (!res.ok) throw new Error(res.status === 404 ? "The atlassian-prs server plugin isn't installed (hn install opencode-plugin)" : res.error || `HTTP ${res.status}`);
+        const out = (res.json && res.json.output) || res.json || {};
+        if (out.error) throw new Error(out.error);
+        return out.data;
+    }
+
+    const readBitbucket = (operation, inputs) => rpc("read", { operation, inputs });
+
+    // Puts what was last read from Bitbucket in the folder's state.
+    function withBitbucket(f) {
+        const st = f.state;
+        if (!st || !st.bitbucket || !f.bitbucket || f.bitbucket.repo !== st.bitbucket) return;
+        const prs = f.bitbucket.prs;
+        st.pr = prs.find((p) => p.head === st.branch) || null;
+        st.others = prs.filter((p) => p !== st.pr);
+        st.ghError = f.bitbucket.error;
+    }
+
+    // Only when the user opens the card: unlike `gh`, it goes through their Atlassian account's MCP
+    // server, so it isn't polled.
+    function loadBitbucket(dir) {
+        const f = folder(dir);
+        // Asked for while git is being read for the first time: `refresh` comes back here.
+        f.bitbucketWanted = f.state == null;
+        const repo = f.state && f.state.bitbucket;
+        if (!repo || f.bitbucketLoading) return;
+        f.bitbucketLoading = true;
+        changed.Fire();
+        task.spawn(async () => {
+            const next = { repo, prs: f.bitbucket && f.bitbucket.repo === repo ? f.bitbucket.prs : [], error: null };
+            try {
+                next.prs = await B.list(readBitbucket, repo);
+            } catch (e) {
+                next.error = String((e && e.message) || e);
+            }
+            f.bitbucket = next;
+            f.bitbucketLoading = false;
+            withBitbucket(f);
             changed.Fire();
         });
     }
@@ -59,8 +113,8 @@ module.exports = plugin.defineWindow((ctx) => {
         return !f.loading && System.Now() - f.loadedAt > REFRESH_SECONDS * 1000;
     }
 
-    // Runs an action, shows how it went, and reads the folder again.
-    function act(dir, label, fn) {
+    // Runs an action, shows how it went, and reads the folder again. `after` runs once it is done.
+    function act(dir, label, fn, after) {
         const f = folder(dir);
         if (f.busy) return;
         f.busy = label;
@@ -80,6 +134,7 @@ module.exports = plugin.defineWindow((ctx) => {
             }
             f.loadedAt = 0;
             refresh(dir);
+            if (after) after();
         });
     }
 
@@ -101,6 +156,7 @@ module.exports = plugin.defineWindow((ctx) => {
             await task.wait(REFRESH_SECONDS);
             const dir = currentDir();
             if (dir && stale(dir)) refresh(dir);
+            if (dir) panel.poll(dir);
         }
     });
 
@@ -131,9 +187,17 @@ module.exports = plugin.defineWindow((ctx) => {
         rebase: { title: "Rebase and merge", detail: "Replays the commits on the base, no merge commit", how: "rebased onto the base branch, commit by commit" },
     };
 
-    function prActions(pr, current, merges) {
+    function prActions(pr, current, merges, bitbucket) {
+        if (bitbucket) {
+            return [
+                { id: "view", title: "View pull request", icon: prIconName(pr), enabled: true },
+                { id: "open", title: "Open on Bitbucket", icon: "arrow-up-right", enabled: true },
+                { id: "copy", title: "Copy link", icon: "copy", enabled: true },
+            ];
+        }
         const mergeable = canMerge(pr);
         const items = [
+            { id: "view", title: "View pull request", icon: prIconName(pr), enabled: true },
             { id: "open", title: "Open on GitHub", icon: "arrow-up-right", enabled: true },
             { id: "copy", title: "Copy link", icon: "copy", enabled: true },
         ];
@@ -170,9 +234,32 @@ module.exports = plugin.defineWindow((ctx) => {
         if (data.kind === "commit") return commitActions(st);
         if (data.kind === "pr") {
             const pr = findPr(st, data.number);
-            return pr ? prActions(pr, data.current, st.merges) : null;
+            return pr ? prActions(pr, data.current, st.merges, st.bitbucket) : null;
         }
         return null;
+    }
+
+    // Asks twice, the second time for the number, then merges. With `pr.oid`, only if that is still the last commit.
+    async function mergePr(dir, repo, pr, method, after) {
+        const m = MERGES[method];
+        let body = `#${pr.number} ${pr.title}\n${pr.head} into ${pr.base}, ${m.how}. The branch is deleted after merging.`;
+        if (pr.checks === "failing") body += "\n\nSome checks are failing.";
+        else if (pr.checks === "pending") body += "\n\nSome checks are still running.";
+        if (pr.review === "CHANGES_REQUESTED") body += "\nChanges were requested in review.";
+        const ok = await Dialog.ConfirmAsync({ title: `${m.title}?`, body, confirmLabel: "Continue", destructive: pr.checks === "failing" });
+        if (!ok) return;
+        const typed = await Dialog.PromptAsync({
+            title: `Merge #${pr.number} into ${pr.base}`,
+            body: `This can't be undone from here. Type ${pr.number} to confirm.`,
+            placeholder: String(pr.number),
+            confirmLabel: m.title,
+        });
+        if (typed == null) return;
+        if (typed.trim().replace(/^#/, "") !== String(pr.number)) {
+            Toast.Error("Not merged", "The number doesn't match");
+            return;
+        }
+        act(dir, `${m.title} #${pr.number}`, () => G.merge(run, dir, repo, pr.number, method, pr.oid), after);
     }
 
     // Runs a flyout item, with the folder's state as it is now.
@@ -191,7 +278,9 @@ module.exports = plugin.defineWindow((ctx) => {
         } else if (data.kind === "pr") {
             const pr = findPr(st, data.number);
             if (!pr) return;
-            if (id === "open") {
+            if (id === "view") {
+                panel.open(pr.number);
+            } else if (id === "open") {
                 System.OpenExternal(pr.url);
             } else if (id === "copy") {
                 System.CopyText(pr.url);
@@ -200,14 +289,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 act(dir, `Check out #${pr.number}`, () => G.checkout(run, dir, st.ghRepo, pr.number));
             } else if (id.startsWith("merge:")) {
                 const method = id.slice("merge:".length);
-                const m = MERGES[method];
-                if (!m) return;
-                let body = `#${pr.number} ${pr.title}\n${pr.head} into ${pr.base}, ${m.how}. The branch is deleted after merging.`;
-                if (pr.checks === "failing") body += "\n\nSome checks are failing.";
-                else if (pr.checks === "pending") body += "\n\nSome checks are still running.";
-                if (pr.review === "CHANGES_REQUESTED") body += "\nChanges were requested in review.";
-                const ok = await Dialog.ConfirmAsync({ title: `${m.title}?`, body, confirmLabel: m.title, destructive: pr.checks === "failing" });
-                if (ok) act(dir, `${m.title} #${pr.number}`, () => G.merge(run, dir, st.ghRepo, pr.number, method));
+                if (MERGES[method]) await mergePr(dir, st.ghRepo, pr, method);
             }
         } else if (data.kind === "commit") {
             if (id === "commit" || id === "commit-push") {
@@ -340,7 +422,7 @@ module.exports = plugin.defineWindow((ctx) => {
             }
 
             if (st.ghError) {
-                rows.push(ui.text(`gh: ${st.ghError}`, { key: "git-pr-gherror", size: 11, color: "status-warning", px: 8, maxLines: 2 }));
+                rows.push(ui.text(st.bitbucket ? st.ghError : `gh: ${st.ghError}`, { key: "git-pr-gherror", size: 11, color: "status-warning", px: 8, maxLines: 2 }));
             }
 
             rows.push(ui.divider({ key: "git-pr-div" }));
@@ -372,8 +454,8 @@ module.exports = plugin.defineWindow((ctx) => {
         }
 
         const footer = ui.row({ key: "git-pr-footer", w: "full", px: 8, pt: 4, pb: 2, align: "center", gap: 6 }, [
-            ui.text(f.loading ? "Refreshing…" : "", { size: 11, color: "text-weaker", grow: 1 }),
-            ui.iconButton({ key: "git-pr-refresh", icon: "git-refresh", size: "small", variant: "ghost", label: "Refresh", onPress: view.Handler(() => refresh(dir)) }),
+            ui.text(f.loading || f.bitbucketLoading ? "Refreshing…" : "", { size: 11, color: "text-weaker", grow: 1 }),
+            ui.iconButton({ key: "git-pr-refresh", icon: "git-refresh", size: "small", variant: "ghost", label: "Refresh", onPress: view.Handler(() => { refresh(dir); loadBitbucket(dir); }) }),
         ]);
 
         return ui.col({ key: "git-pr-card", role: "group", label: "Git & PR", w: 320, pad: 4, gap: 2, radius: 8, fill: "surface-1", shadow: "floating" },
@@ -401,6 +483,7 @@ module.exports = plugin.defineWindow((ctx) => {
             task.defer(() => {
                 folder(dir).loadedAt = 0;
                 refresh(dir);
+                loadBitbucket(dir);
             });
         }
     }
@@ -458,6 +541,8 @@ module.exports = plugin.defineWindow((ctx) => {
         },
     });
 
+    const panel = createPanel({ ctx, run, changed, folder, refresh, act, merge: mergePr, MERGES, canMerge, prIcon, readBitbucket });
+
     // The header button: branch, and the pull request with its checks.
     ctx.AddSlot({
         id: "header",
@@ -497,5 +582,43 @@ module.exports = plugin.defineWindow((ctx) => {
         title: "Git & PR: Show branch and pull request",
         requiresSession: true,
         run: () => toggle(),
+    });
+
+    ctx.AddCommand({
+        id: "view",
+        title: "Git & PR: View this branch's pull request",
+        requiresSession: true,
+        run: () => {
+            const dir = currentDir();
+            const st = dir ? folder(dir).state : null;
+            if (st && st.pr) panel.open(st.pr.number);
+            else Toast.Error("No pull request", "This branch has none, or it is still loading");
+        },
+    });
+
+    // For adding to what Bitbucket support can do: its operations' inputs and the names and types,
+    // never the values, of its answers.
+    ctx.AddCommand({
+        id: "describe-bitbucket",
+        title: "Git & PR: Copy Bitbucket diagnostics",
+        requiresSession: true,
+        run: () => {
+            const dir = currentDir();
+            const st = dir ? folder(dir).state : null;
+            const pr = st && (st.pr || st.others[0]);
+            if (!st || !st.bitbucket || !pr) {
+                Toast.Error("No Bitbucket pull request", "Open the Git & PR card in a Bitbucket repository with an open pull request first");
+                return;
+            }
+            task.spawn(async () => {
+                try {
+                    const out = await rpc("describe", { inputs: B.target(st.bitbucket, pr.number) });
+                    System.CopyText(JSON.stringify(out, null, 2));
+                    Toast.Success("Diagnostics copied", "Names and types only. Read it before you share it");
+                } catch (e) {
+                    Toast.Error("Could not read the diagnostics", String((e && e.message) || e));
+                }
+            });
+        },
     });
 });

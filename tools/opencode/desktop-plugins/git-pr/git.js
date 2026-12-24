@@ -1,6 +1,8 @@
 // Reads a folder's git and GitHub state and runs the actions on it, through `git` and `gh`.
 // Every function takes `run`, the Process service's RunAsync.
 
+const B = require("./bitbucket");
+
 const TIMEOUT = 30;
 
 async function exec(run, dir, program, args) {
@@ -124,6 +126,7 @@ async function load(run, dir) {
     const remote = await git(run, dir, ["remote", "get-url", "origin"]);
     const ghRepo = remote.ok ? githubRepo(remote.stdout) : null;
     const github = ghRepo != null;
+    const bitbucket = remote.ok ? B.repoOf(remote.stdout) : null;
     let pr = null;
     let prs = [];
     let ghError = null;
@@ -146,7 +149,7 @@ async function load(run, dir) {
     }
     const others = prs.filter((p) => pr == null || p.number !== pr.number);
     const merges = github && (pr || others.length > 0) ? await mergeMethods(run, dir, ghRepo) : null;
-    return { repo: true, branch, detached, base, github, ghRepo, merges, ...status, changes, pr, others, ghError };
+    return { repo: true, branch, detached, base, github, ghRepo, bitbucket, merges, ...status, changes, pr, others, ghError };
 }
 
 async function push(run, dir, hasUpstream) {
@@ -192,8 +195,10 @@ async function mergeMethods(run, dir, repo) {
     }
 }
 
-function merge(run, dir, repo, number, method) {
-    return gh(run, dir, repo, ["pr", "merge", String(number), `--${method}`, "--delete-branch"]);
+// With `oid`, only while that is the pull request's last commit.
+function merge(run, dir, repo, number, method, oid) {
+    const args = ["pr", "merge", String(number), `--${method}`, "--delete-branch"];
+    return gh(run, dir, repo, oid ? [...args, "--match-head-commit", oid] : args);
 }
 
 function checkout(run, dir, repo, number) {

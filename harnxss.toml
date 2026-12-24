@@ -90,6 +90,12 @@ each = "tools/opencode/agents/*.md"
 path = "~/.config/opencode/agents/{file}"
 tool = "opencode"
 
+# Server plugins. `atlassian-prs` is what git-pr reads Bitbucket through.
+[component.opencode-plugin]
+each = "tools/opencode/plugins/*.ts"
+path = "~/.config/opencode/plugins/{file}"
+tool = "opencode"
+
 # OpenCode Desktop (Rune): one plugins dir per channel.
 [component.desktop-plugin]
 each = "tools/opencode/desktop-plugins/*"

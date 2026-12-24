@@ -590,6 +590,13 @@ module.exports = function createPanel(env) {
     });
 
     return {
+        repoOf,
+        // What was read of a pull request, or null.
+        details(dir, number) {
+            const repo = repoOf(dir);
+            const e = repo && prs[keyOf(repo, number)];
+            return (e && e.data) || null;
+        },
         // The number of the pull request on screen, or null.
         shown(dir) {
             const s = ctx.GetService("Sessions").Routed();

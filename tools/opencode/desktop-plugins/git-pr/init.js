@@ -8,11 +8,14 @@ const ui = require("@opencode/ui");
 const G = require("./git");
 const B = require("./bitbucket");
 const createPanel = require("./pr-panel");
+const { matching, noteOf } = require("./mention");
 
 const TRIGGER = "git-pr-trigger";
 // The app's fixed anchor at the end of the session header, which header popovers hang from.
 const ANCHOR = "session-header-anchor";
 const REFRESH_SECONDS = 60;
+// How old the list of Bitbucket's pull requests can be for a mention.
+const BITBUCKET_SECONDS = 300;
 
 module.exports = plugin.defineWindow((ctx) => {
     const Sessions = ctx.GetService("Sessions");
@@ -105,7 +108,7 @@ module.exports = plugin.defineWindow((ctx) => {
         st.ghError = f.bitbucket.error;
     }
 
-    // Only when the user opens the card: unlike `gh`, it goes through their Atlassian account's MCP
+    // Only when the user opens the card or types a mention: unlike `gh`, it goes through their Atlassian account's MCP
     // server, so it isn't polled.
     function loadBitbucket(dir) {
         const f = folder(dir);
@@ -124,6 +127,7 @@ module.exports = plugin.defineWindow((ctx) => {
             }
             f.bitbucket = next;
             f.bitbucketLoading = false;
+            f.bitbucketAt = System.Now();
             withBitbucket(f);
             changed.Fire();
         });
@@ -569,6 +573,31 @@ module.exports = plugin.defineWindow((ctx) => {
     });
 
     const panel = createPanel({ ctx, run, changed, folder, refresh, act, merge: mergePr, MERGES, canMerge, prIcon, confirmTwice, callBitbucket });
+
+    // `@` and a number or part of a title refers to an open pull request in the prompt.
+    ctx.AddMentionProvider({
+        id: "pull-requests",
+        label: "Pull requests",
+        icon: "pr-open",
+        query: (text, context) => {
+            const dir = context.directory || currentDir();
+            if (!dir) return [];
+            const f = folder(dir);
+            const st = f.state;
+            // It can't wait for an answer here: a later key finds it. A new session's draft doesn't tell
+            // its server, so there it offers only what is already known.
+            if (currentDir() === dir) {
+                if (st == null || stale(dir)) task.defer(() => refresh(dir));
+                if (st == null ? !f.bitbucketWanted : st.bitbucket && !f.bitbucketLoading && System.Now() - (f.bitbucketAt || 0) > BITBUCKET_SECONDS * 1000) task.defer(() => loadBitbucket(dir));
+            }
+            const repo = st && panel.repoOf(dir);
+            if (!repo) return [];
+            return matching([st.pr, ...(st.others || [])].filter((p) => p && p.state === "OPEN"), text).map((p) => ({
+                id: String(p.number), label: `#${p.number} ${p.title}`, description: p.head, text: `#${p.number}`,
+                note: noteOf(repo, p, panel.details(dir, p.number)),
+            }));
+        },
+    });
 
     // The header button: branch, and the pull request with its checks.
     ctx.AddSlot({

@@ -52,9 +52,11 @@ jobs:
           name: hn-${{ matrix.host }}
           path: hn-${{ matrix.host }}
 
+  # Publishes whatever built: a platform whose runner never came (macOS arm64 queues for hours at
+  # times) is left out, and install.sh builds hn there from source.
   release:
     needs: build
-    if: startsWith(github.ref, 'refs/tags/hn-v')
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/hn-v') }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
@@ -64,7 +66,9 @@ jobs:
 
       - name: Checksums
         working-directory: dist
-        run: sha256sum hn-* > SHA256SUMS.txt
+        run: |
+          ls hn-* > /dev/null
+          sha256sum hn-* > SHA256SUMS.txt
 
       - uses: softprops/action-gh-release@v2
         with:

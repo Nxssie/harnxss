@@ -16,8 +16,16 @@ function git(run, dir, args) {
     return exec(run, dir, "git", args);
 }
 
-function gh(run, dir, args) {
-    return exec(run, dir, "gh", args);
+// `repo` is origin's `owner/name`. Always passed: with more than one remote (an `upstream` on a
+// fork) and no `gh repo set-default`, gh picks the other remote's repository.
+function gh(run, dir, repo, args) {
+    return exec(run, dir, "gh", repo ? [...args, "--repo", repo] : args);
+}
+
+// `owner/name` from a GitHub remote URL (ssh or https), or null.
+function githubRepo(url) {
+    const m = /github\.com[:/]([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/.exec(url || "");
+    return m ? `${m[1]}/${m[2]}` : null;
 }
 
 // `## main...origin/main [ahead 1, behind 2]` and the changed paths after it.
@@ -93,7 +101,10 @@ async function load(run, dir) {
         git(run, dir, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]),
     ]);
     const status = parseStatus(statusOut.stdout);
-    const branch = branchOut.ok && branchOut.stdout !== "HEAD" ? branchOut.stdout : status.head;
+    // Detached HEAD: `rev-parse` prints "HEAD" and status says "HEAD (no branch)".
+    const detached = (branchOut.ok && branchOut.stdout === "HEAD") || /^HEAD \(no branch\)$/.test(status.head);
+    const branch = detached ? null : (branchOut.ok ? branchOut.stdout : status.head);
+    if (detached) status.upstream = null;
     let base = baseOut.ok ? baseOut.stdout : null;
     if (base == null) {
         const main = await git(run, dir, ["rev-parse", "--verify", "--quiet", "origin/main"]);
@@ -111,18 +122,20 @@ async function load(run, dir) {
             : { mode: "none", files: 0, add: 0, del: 0 };
 
     const remote = await git(run, dir, ["remote", "get-url", "origin"]);
-    const github = remote.ok && /github\.com[:/]/.test(remote.stdout);
+    const ghRepo = remote.ok ? githubRepo(remote.stdout) : null;
+    const github = ghRepo != null;
     let pr = null;
     let prs = [];
     let ghError = null;
     if (github) {
+        // With --repo, `pr view` needs the branch: it no longer infers it from the checkout.
         const [view, list] = await Promise.all([
-            gh(run, dir, ["pr", "view", "--json", PR_FIELDS]),
-            gh(run, dir, ["pr", "list", "--state", "open", "--limit", "20", "--json", LIST_FIELDS]),
+            detached || !branch ? Promise.resolve({ ok: false, stdout: "", stderr: "" }) : gh(run, dir, ghRepo, ["pr", "view", branch, "--json", PR_FIELDS]),
+            gh(run, dir, ghRepo, ["pr", "list", "--state", "open", "--limit", "20", "--json", LIST_FIELDS]),
         ]);
         if (view.ok) {
             try { pr = prOf(JSON.parse(view.stdout)); } catch (_) { pr = null; }
-        } else if (!/no (open )?pull requests? found/i.test(view.stderr)) {
+        } else if (view.stderr && !/no (open )?pull requests? found/i.test(view.stderr)) {
             ghError = view.stderr.split("\n")[0] || null;
         }
         if (list.ok) {
@@ -132,7 +145,8 @@ async function load(run, dir) {
         }
     }
     const others = prs.filter((p) => pr == null || p.number !== pr.number);
-    return { repo: true, branch, base, github, ...status, changes, pr, others, ghError };
+    const merges = github && (pr || others.length > 0) ? await mergeMethods(run, dir, ghRepo) : null;
+    return { repo: true, branch, detached, base, github, ghRepo, merges, ...status, changes, pr, others, ghError };
 }
 
 async function push(run, dir, hasUpstream) {
@@ -149,18 +163,41 @@ function pull(run, dir) {
     return git(run, dir, ["pull", "--ff-only"]);
 }
 
-async function createPr(run, dir, hasUpstream) {
+// Opens the pull request on origin's repository, from `branch` into its default branch.
+async function createPr(run, dir, repo, branch, hasUpstream) {
     const pushed = await push(run, dir, hasUpstream);
     if (!pushed.ok) return pushed;
-    return gh(run, dir, ["pr", "create", "--fill"]);
+    return gh(run, dir, repo, ["pr", "create", "--fill", "--head", branch]);
 }
 
-function merge(run, dir, number, method) {
-    return gh(run, dir, ["pr", "merge", String(number), `--${method}`, "--delete-branch"]);
+// The ways the repository lets pull requests merge, read once per repository and kept:
+// a subset of ["merge", "squash", "rebase"] in that order, or null when it can't be read.
+const mergeMethodsByRepo = {};
+
+async function mergeMethods(run, dir, repo) {
+    if (repo in mergeMethodsByRepo) return mergeMethodsByRepo[repo];
+    // `repo view` takes the repository as its argument, not `--repo`.
+    const out = await gh(run, dir, null, ["repo", "view", repo, "--json", "mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed"]);
+    if (!out.ok) return null;
+    try {
+        const r = JSON.parse(out.stdout);
+        const methods = [];
+        if (r.mergeCommitAllowed) methods.push("merge");
+        if (r.squashMergeAllowed) methods.push("squash");
+        if (r.rebaseMergeAllowed) methods.push("rebase");
+        mergeMethodsByRepo[repo] = methods;
+        return methods;
+    } catch (_) {
+        return null;
+    }
 }
 
-function checkout(run, dir, number) {
-    return gh(run, dir, ["pr", "checkout", String(number)]);
+function merge(run, dir, repo, number, method) {
+    return gh(run, dir, repo, ["pr", "merge", String(number), `--${method}`, "--delete-branch"]);
 }
 
-module.exports = { load, push, commit, pull, createPr, merge, checkout, checksState, parseStatus, parseShortstat };
+function checkout(run, dir, repo, number) {
+    return gh(run, dir, repo, ["pr", "checkout", String(number)]);
+}
+
+module.exports = { load, push, commit, pull, createPr, merge, mergeMethods, checkout, checksState, parseStatus, parseShortstat, githubRepo };

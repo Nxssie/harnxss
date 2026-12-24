@@ -7,13 +7,14 @@ const ui = require("@opencode/ui");
 const G = require("./git");
 
 const TRIGGER = "git-pr-trigger";
+// The app's fixed anchor at the end of the session header, which header popovers hang from.
+const ANCHOR = "session-header-anchor";
 const REFRESH_SECONDS = 60;
 
 module.exports = plugin.defineWindow((ctx) => {
     const Sessions = ctx.GetService("Sessions");
     const Process = ctx.GetService("Process");
     const Popover = ctx.GetService("Popover");
-    const Menu = ctx.GetService("Menu");
     const Dialog = ctx.GetService("Dialog");
     const Toast = ctx.GetService("Toast");
     const System = ctx.GetService("System");
@@ -105,93 +106,126 @@ module.exports = plugin.defineWindow((ctx) => {
 
     // ── Actions ────────────────────────────────────────────────────────────────────────────────
 
-    async function branchMenu(dir, st) {
-        const picked = await Menu.OpenAsync({
-            anchorKey: "git-pr-branch",
-            side: "right",
-            align: "start",
-            items: [
-                { id: "copy", title: "Copy branch name", icon: "copy" },
-                { kind: "separator" },
-                { id: "pull", title: "Pull (fast-forward)", enabled: Boolean(st.upstream) },
-                { id: "push", title: st.upstream ? "Push" : "Publish branch" },
-            ],
-        });
-        if (picked === "copy") {
-            System.CopyText(st.branch);
-            Toast.Success("Copied", st.branch);
-        } else if (picked === "pull") {
-            act(dir, "Pull", () => G.pull(run, dir));
-        } else if (picked === "push") {
-            act(dir, st.upstream ? "Push" : "Publish branch", () => G.push(run, dir, Boolean(st.upstream)));
-        }
+    // Each card row with actions opens them in a flyout beside it (`ui.flyoutRow` and the
+    // "actions" popover below): the host places it, opens it and closes it on Esc, a press outside
+    // or the row again. A `Menu` opened from inside the popover did not close that way.
+    // Items: { id, title, icon?, enabled } or { separator: true }.
+
+    function branchActions(st) {
+        return [
+            { id: "copy", title: "Copy branch name", icon: "copy", enabled: Boolean(st.branch) },
+            { separator: true },
+            { id: "pull", title: "Pull (fast-forward)", enabled: Boolean(st.upstream) },
+            { id: "push", title: st.upstream ? "Push" : "Publish branch", enabled: !st.detached },
+        ];
     }
 
     function canMerge(pr) {
         return pr.state === "OPEN" && !pr.draft && pr.mergeable !== "CONFLICTING";
     }
 
-    async function prMenu(dir, pr, anchorKey, current) {
+    // The merge methods, as GitHub's merge button offers them, with what each does.
+    const MERGES = {
+        merge: { title: "Create a merge commit", detail: "Keeps every commit, joined by a merge commit", how: "with a merge commit, keeping every commit" },
+        squash: { title: "Squash and merge", detail: "Combines the commits into one on the base", how: "squashed into one commit" },
+        rebase: { title: "Rebase and merge", detail: "Replays the commits on the base, no merge commit", how: "rebased onto the base branch, commit by commit" },
+    };
+
+    function prActions(pr, current, merges) {
         const mergeable = canMerge(pr);
-        /** @type {MenuEntry[]} */
         const items = [
-            { id: "open", title: "Open on GitHub", icon: "arrow-up-right" },
-            { id: "copy", title: "Copy link", icon: "copy" },
+            { id: "open", title: "Open on GitHub", icon: "arrow-up-right", enabled: true },
+            { id: "copy", title: "Copy link", icon: "copy", enabled: true },
         ];
-        if (!current) items.push({ id: "checkout", title: "Check out branch" });
-        items.push(
-            { kind: "separator" },
-            { id: "squash", title: "Squash and merge", enabled: mergeable },
-            { id: "merge", title: "Create a merge commit", enabled: mergeable },
-            { id: "rebase", title: "Rebase and merge", enabled: mergeable }
-        );
-        const picked = await Menu.OpenAsync({ anchorKey, side: "right", align: "start", items });
-        if (picked === "open") {
-            System.OpenExternal(pr.url);
-        } else if (picked === "copy") {
-            System.CopyText(pr.url);
-            Toast.Success("Copied", pr.url);
-        } else if (picked === "checkout") {
-            act(dir, `Check out #${pr.number}`, () => G.checkout(run, dir, pr.number));
-        } else if (picked === "squash" || picked === "merge" || picked === "rebase") {
-            const how = { squash: "Squash and merge", merge: "Merge", rebase: "Rebase and merge" }[picked];
-            let body = `#${pr.number} ${pr.title}\n${pr.head} into ${pr.base}. The branch is deleted after merging.`;
-            if (pr.checks === "failing") body += "\n\nSome checks are failing.";
-            else if (pr.checks === "pending") body += "\n\nSome checks are still running.";
-            if (pr.review === "CHANGES_REQUESTED") body += "\nChanges were requested in review.";
-            const ok = await Dialog.ConfirmAsync({ title: `${how}?`, body, confirmLabel: how, destructive: pr.checks === "failing" });
-            if (ok) act(dir, `${how} #${pr.number}`, () => G.merge(run, dir, pr.number, picked));
+        if (!current) items.push({ id: "checkout", title: "Check out branch", enabled: true });
+        items.push({ separator: true });
+        if (merges == null) {
+            items.push({ id: "merge-unknown", title: "Merge", detail: "Could not read how this repository merges", enabled: false });
+        } else if (merges.length === 0) {
+            items.push({ id: "merge-none", title: "Merge", detail: "This repository allows no merge method", enabled: false });
+        } else {
+            for (const m of merges) items.push({ id: `merge:${m}`, title: MERGES[m].title, detail: MERGES[m].detail, enabled: mergeable });
         }
+        return items;
     }
 
-    async function commitMenu(dir, st) {
-        const picked = await Menu.OpenAsync({
-            anchorKey: "git-pr-commit",
-            side: "right",
-            align: "start",
-            items: [
-                { id: "commit-push", title: "Commit & push", enabled: st.dirty > 0 },
-                { id: "commit", title: "Commit", enabled: st.dirty > 0 },
-                { kind: "separator" },
-                { id: "push", title: st.upstream ? `Push${st.ahead ? ` (${st.ahead})` : ""}` : "Publish branch", enabled: !st.upstream || st.ahead > 0 },
-                { id: "pull", title: `Pull${st.behind ? ` (${st.behind})` : ""}`, enabled: Boolean(st.upstream) },
-            ],
-        });
-        if (picked === "commit" || picked === "commit-push") {
-            const message = await askMessage();
-            if (!message || !message.trim()) return;
-            if (picked === "commit") {
-                act(dir, "Commit", () => G.commit(run, dir, message.trim()));
-            } else {
-                act(dir, "Commit & push", async () => {
-                    const c = await G.commit(run, dir, message.trim());
-                    return c.ok ? G.push(run, dir, Boolean(st.upstream)) : c;
-                });
+    function commitActions(st) {
+        return [
+            { id: "commit-push", title: "Commit & push", enabled: st.dirty > 0 && !st.detached },
+            { id: "commit", title: "Commit", enabled: st.dirty > 0 },
+            { separator: true },
+            { id: "push", title: st.upstream ? `Push${st.ahead ? ` (${st.ahead})` : ""}` : "Publish branch", enabled: !st.detached && (!st.upstream || st.ahead > 0) },
+            { id: "pull", title: `Pull${st.behind ? ` (${st.behind})` : ""}`, enabled: Boolean(st.upstream) },
+        ];
+    }
+
+    // The pull request a flyout is about: the branch's own, or one of the others.
+    function findPr(st, number) {
+        if (st.pr && st.pr.number === number) return st.pr;
+        return st.others.find((p) => p.number === number) || null;
+    }
+
+    function actionsFor(st, data) {
+        if (data.kind === "branch") return branchActions(st);
+        if (data.kind === "commit") return commitActions(st);
+        if (data.kind === "pr") {
+            const pr = findPr(st, data.number);
+            return pr ? prActions(pr, data.current, st.merges) : null;
+        }
+        return null;
+    }
+
+    // Runs a flyout item, with the folder's state as it is now.
+    async function perform(dir, data, id) {
+        const st = folder(dir).state;
+        if (!st || !st.repo) return;
+        if (data.kind === "branch") {
+            if (id === "copy") {
+                System.CopyText(st.branch);
+                Toast.Success("Copied", st.branch);
+            } else if (id === "pull") {
+                act(dir, "Pull", () => G.pull(run, dir));
+            } else if (id === "push") {
+                act(dir, st.upstream ? "Push" : "Publish branch", () => G.push(run, dir, Boolean(st.upstream)));
             }
-        } else if (picked === "push") {
-            act(dir, st.upstream ? "Push" : "Publish branch", () => G.push(run, dir, Boolean(st.upstream)));
-        } else if (picked === "pull") {
-            act(dir, "Pull", () => G.pull(run, dir));
+        } else if (data.kind === "pr") {
+            const pr = findPr(st, data.number);
+            if (!pr) return;
+            if (id === "open") {
+                System.OpenExternal(pr.url);
+            } else if (id === "copy") {
+                System.CopyText(pr.url);
+                Toast.Success("Copied", pr.url);
+            } else if (id === "checkout") {
+                act(dir, `Check out #${pr.number}`, () => G.checkout(run, dir, st.ghRepo, pr.number));
+            } else if (id.startsWith("merge:")) {
+                const method = id.slice("merge:".length);
+                const m = MERGES[method];
+                if (!m) return;
+                let body = `#${pr.number} ${pr.title}\n${pr.head} into ${pr.base}, ${m.how}. The branch is deleted after merging.`;
+                if (pr.checks === "failing") body += "\n\nSome checks are failing.";
+                else if (pr.checks === "pending") body += "\n\nSome checks are still running.";
+                if (pr.review === "CHANGES_REQUESTED") body += "\nChanges were requested in review.";
+                const ok = await Dialog.ConfirmAsync({ title: `${m.title}?`, body, confirmLabel: m.title, destructive: pr.checks === "failing" });
+                if (ok) act(dir, `${m.title} #${pr.number}`, () => G.merge(run, dir, st.ghRepo, pr.number, method));
+            }
+        } else if (data.kind === "commit") {
+            if (id === "commit" || id === "commit-push") {
+                const message = await askMessage();
+                if (!message || !message.trim()) return;
+                if (id === "commit") {
+                    act(dir, "Commit", () => G.commit(run, dir, message.trim()));
+                } else {
+                    act(dir, "Commit & push", async () => {
+                        const c = await G.commit(run, dir, message.trim());
+                        return c.ok ? G.push(run, dir, Boolean(st.upstream)) : c;
+                    });
+                }
+            } else if (id === "push") {
+                act(dir, st.upstream ? "Push" : "Publish branch", () => G.push(run, dir, Boolean(st.upstream)));
+            } else if (id === "pull") {
+                act(dir, "Pull", () => G.pull(run, dir));
+            }
         }
     }
 
@@ -209,6 +243,22 @@ module.exports = plugin.defineWindow((ctx) => {
         if (checks === "pending") return ui.icon("git-pending", { size: 14, color: "status-warning" });
         if (checks === "passing") return ui.icon("git-check", { size: 14, color: "status-success" });
         return null;
+    }
+
+    function prIconName(pr) {
+        if (pr.state === "MERGED") return "pr-merged";
+        if (pr.state === "CLOSED") return "pr-closed";
+        return pr.draft ? "pr-draft" : "pr-open";
+    }
+
+    function checksText(checks) {
+        return { failing: "checks failing", pending: "checks running", passing: "checks passed" }[checks];
+    }
+
+    // A card row whose actions open in the "actions" flyout beside it. The popover hangs at the
+    // window's right edge, so the flyout opens on the left.
+    function flyout(key, icon, text, detail, data) {
+        return ui.flyoutRow({ key, icon, text, detail, popover: "actions", props: data, side: "left", radius: 6 });
     }
 
     // A card row: icon, text, a trailing part and a chevron, pressable.
@@ -261,18 +311,17 @@ module.exports = plugin.defineWindow((ctx) => {
         } else {
             // Branch
             const sync = [st.ahead ? `↑${st.ahead}` : "", st.behind ? `↓${st.behind}` : ""].filter(Boolean).join(" ");
-            rows.push(row(view, "git-pr-branch", ui.icon("git-branch", { size: 16, color: "icon-base" }), st.branch || "(detached)",
-                sync ? ui.text(sync, { size: 12, color: "text-weak", tabular: true }) : (st.upstream ? null : ui.text("not published", { size: 12, color: "text-weaker" })),
-                () => branchMenu(dir, st)));
+            rows.push(flyout("git-pr-branch", "git-branch", st.branch || "(detached)",
+                sync || (st.upstream || st.detached ? undefined : "not published"), { dir, kind: "branch" }));
 
             // Pull request
             if (st.pr) {
                 const pr = st.pr;
-                rows.push(row(view, "git-pr-current", prIcon(pr, 16), `#${pr.number}: ${pr.title}`, checksIcon(pr.checks),
-                    () => prMenu(dir, pr, "git-pr-current", true)));
+                rows.push(flyout("git-pr-current", prIconName(pr), `#${pr.number}: ${pr.title}`, checksText(pr.checks),
+                    { dir, kind: "pr", number: pr.number, current: true }));
             } else if (st.github && st.base && st.branch && `origin/${st.branch}` !== st.base) {
                 rows.push(row(view, "git-pr-create", ui.icon("plus", { size: 16, color: "icon-base" }), "Create pull request", null,
-                    () => act(dir, "Create pull request", () => G.createPr(run, dir, Boolean(st.upstream))), { chevron: false }));
+                    () => act(dir, "Create pull request", () => G.createPr(run, dir, st.ghRepo, st.branch, Boolean(st.upstream))), { chevron: false }));
             }
 
             // Other open pull requests
@@ -282,10 +331,10 @@ module.exports = plugin.defineWindow((ctx) => {
                     f.showOthers ? "Show less" : `Show ${st.others.length} more`, null,
                     () => { f.showOthers = !f.showOthers; changed.Fire(); }, { chevron: false, muted: true }));
                 if (f.showOthers) {
-                    st.others.forEach((pr, i) => {
+                    st.others.forEach((pr) => {
                         const key = `git-pr-other-${pr.number}`;
-                        rows.push(row(view, key, prIcon(pr, 16), `#${pr.number}: ${pr.title}`, checksIcon(pr.checks),
-                            () => prMenu(dir, pr, key, false), { weight: "regular" }));
+                        rows.push(flyout(key, prIconName(pr), `#${pr.number}: ${pr.title}`, checksText(pr.checks),
+                            { dir, kind: "pr", number: pr.number, current: false }));
                     });
                 }
             }
@@ -297,9 +346,10 @@ module.exports = plugin.defineWindow((ctx) => {
             rows.push(ui.divider({ key: "git-pr-div" }));
 
             // Commit & push
-            const commitLabel = st.dirty > 0 ? "Commit & push" : !st.upstream ? "Publish branch" : st.ahead > 0 ? `Push ${st.ahead} commit${st.ahead === 1 ? "" : "s"}` : st.behind > 0 ? `Pull ${st.behind}` : "Up to date";
-            rows.push(row(view, "git-pr-commit", ui.icon(st.dirty > 0 ? "git-commit" : "git-push", { size: 16, color: "icon-base" }),
-                f.busy || commitLabel, f.busy ? ui.loader({ size: 14 }) : null, () => commitMenu(dir, st)));
+            const commitLabel = st.detached ? (st.dirty > 0 ? "Commit" : "Detached HEAD") : st.dirty > 0 ? "Commit & push" : !st.upstream ? "Publish branch" : st.ahead > 0 ? `Push ${st.ahead} commit${st.ahead === 1 ? "" : "s"}` : st.behind > 0 ? `Pull ${st.behind}` : "Up to date";
+            rows.push(f.busy
+                ? row(view, "git-pr-commit", ui.loader({ size: 14 }), f.busy, null, null, { chevron: false })
+                : flyout("git-pr-commit", st.dirty > 0 ? "git-commit" : "git-push", commitLabel, undefined, { dir, kind: "commit" }));
 
             // Changes
             const c = st.changes;
@@ -330,6 +380,7 @@ module.exports = plugin.defineWindow((ctx) => {
             [ui.col({ key: "git-pr-rows", w: "full", gap: 2 }, rows), footer]);
     }
 
+
     ctx.AddPopover({
         id: "main",
         title: "Git & PR",
@@ -342,12 +393,70 @@ module.exports = plugin.defineWindow((ctx) => {
 
     function toggle() {
         const dir = currentDir();
-        if (!Popover.IsOpen("main") && dir) {
-            folder(dir).loadedAt = 0;
-            refresh(dir);
+        const opening = !Popover.IsOpen("main");
+        // Open first, and only then re-read git: refreshing fires `changed`, which redraws the
+        // header button the popover is anchored to.
+        Popover.Toggle({ id: "main", anchorKey: ANCHOR, triggerKey: TRIGGER, side: "bottom", align: "end", gap: 6 });
+        if (opening && dir) {
+            task.defer(() => {
+                folder(dir).loadedAt = 0;
+                refresh(dir);
+            });
         }
-        Popover.Toggle({ id: "main", anchorKey: TRIGGER, triggerKey: TRIGGER, side: "bottom", align: "end", gap: 6 });
     }
+
+    // A row's actions, beside the card (see `flyout`). Picking one closes both and runs it.
+    function actionRow(view, dir, data, item) {
+        const enabled = item.enabled !== false;
+        return ui.row(
+            {
+                key: `git-pr-action-${item.id}`,
+                role: "button",
+                label: item.title,
+                w: "full",
+                h: item.detail ? 42 : 30,
+                px: 8,
+                gap: 8,
+                align: "center",
+                radius: 4,
+                hover: enabled ? "surface-hover" : undefined,
+                press: enabled ? "surface-press" : undefined,
+                cursor: enabled ? "pointer" : "default",
+                disabled: !enabled,
+                onPress: enabled ? view.Handler(() => {
+                    Popover.Close();
+                    task.spawn(() => perform(dir, data, item.id));
+                }) : undefined,
+            },
+            [
+                item.icon ? ui.icon(item.icon, { size: 14, color: enabled ? "icon-base" : "icon-weaker" }) : null,
+                item.detail
+                    ? ui.col({ grow: 1, shrink: true, minW: 0, gap: 1 }, [
+                        ui.text(item.title, { size: 13, color: enabled ? "text-chrome" : "text-weaker", truncate: true }),
+                        ui.text(item.detail, { size: 11, color: "text-weaker", truncate: true }),
+                    ])
+                    : ui.text(item.title, { size: 13, color: enabled ? "text-chrome" : "text-weaker", truncate: true, grow: 1, shrink: true }),
+            ]
+        );
+    }
+
+    ctx.AddPopover({
+        id: "actions",
+        render: (view, props) => {
+            const data = props.data;
+            if (!data || !data.dir) return null;
+            const st = folder(data.dir).state;
+            if (!st || !st.repo) return null;
+            const items = actionsFor(st, data);
+            if (!items) return null;
+            // Not memoized, like Session details' lists: the host places it beside the row from
+            // its width.
+            return ui.col({ key: "git-pr-actions", role: "list", w: 280, py: 2, radius: 6, fill: "surface-1", shadow: "floating" },
+                items.map((item, i) => item.separator
+                    ? ui.divider({ key: `git-pr-action-sep-${i}` })
+                    : actionRow(view, data.dir, data, item)));
+        },
+    });
 
     // The header button: branch, and the pull request with its checks.
     ctx.AddSlot({
@@ -363,7 +472,7 @@ module.exports = plugin.defineWindow((ctx) => {
             if (st != null && !st.repo) return null;
             return view.Memo("git-pr-header", `${dir}:${props.compact ? 1 : 0}:${changed.Version()}`, () => {
                 const parts = [ui.icon("git-branch", { size: 14, color: "icon-weak" })];
-                if (st && !props.compact) parts.push(ui.text(st.branch, { size: 12, color: "text-muted", truncate: true, maxW: 160 }));
+                if (st && !props.compact) parts.push(ui.text(st.branch || "detached", { size: 12, color: "text-muted", truncate: true, maxW: 160 }));
                 if (st && st.pr) {
                     parts.push(prIcon(st.pr, 14));
                     parts.push(ui.text(`#${st.pr.number}`, { size: 12, color: "text-muted", tabular: true }));

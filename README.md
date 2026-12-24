@@ -40,6 +40,12 @@ deletes the temp clone when it's done:
 curl -fsSL https://raw.githubusercontent.com/Nxssie/harnxss/main/install.sh | sh
 ```
 
+Name components to install only those:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Nxssie/harnxss/main/install.sh | sh -s -- git-pr git-pr-server
+```
+
 To bootstrap a *persistent* clone instead (symlinked, like a manual `git clone` + `./install.sh`),
 set `HARNXSS_DIR`:
 

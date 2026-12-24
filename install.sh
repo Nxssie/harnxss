@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 # install.sh — harnxss bootstrap
 #
-# Gets the repo and the `hn` CLI (cli/, written in Blood), then runs `hn install --all`. What gets
+# Gets the repo and the `hn` CLI (cli/, written in Blood), then runs `hn install` (`--all`, or the components given). What gets
 # installed where lives in harnxss.toml; `hn` does the work and can install single components
 # later (`hn list`, `hn install git-pr`, `hn remove skill/teach`).
 #
@@ -12,6 +12,8 @@
 #                                                         # COPIES resources in (no lasting repo,
 #                                                         # nothing left behind, hn included).
 #                                                         # Good for a work/borrowed machine.
+#   curl -fsSL .../install.sh | sh -s -- git-pr git-pr-server
+#                                                         # the same, only those components
 #   HARNXSS_DIR=~/code/harnxss sh -c "$(curl -fsSL ...)"
 #                                                         # bootstraps a persistent clone at that
 #                                                         # path instead and symlinks into it, same
@@ -21,9 +23,13 @@
 # clone, it is built from cli/ instead, falling back to the release if the build fails.
 set -eu
 
+# Arguments are hn selectors (a component id, name or group); without any, everything.
 for arg in "$@"; do
-  echo "unknown arg: $arg" >&2; exit 2
+  case "$arg" in
+    -*) echo "unknown arg: $arg" >&2; exit 2 ;;
+  esac
 done
+[ $# -gt 0 ] || set -- --all
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
@@ -67,10 +73,10 @@ elif [ -n "${HARNXSS_DIR:-}" ]; then
   echo
 else
   EPHEMERAL=true
-  HARNXSS="$(mktemp -d "${TMPDIR:-/tmp}/harnxss.XXXXXX")"
-  trap 'rm -rf "$HARNXSS"' EXIT
-  clone_harnxss "$HARNXSS/repo"
-  HARNXSS="$HARNXSS/repo"
+  workdir="$(mktemp -d "${TMPDIR:-/tmp}/harnxss.XXXXXX")"
+  trap 'rm -rf "$workdir"' EXIT
+  clone_harnxss "$workdir/repo"
+  HARNXSS="$workdir/repo"
   echo "ephemeral install: copying resources in, no repo or symlinks will be left behind"
   echo
 fi
@@ -132,11 +138,11 @@ echo
 
 # ── Install ──────────────────────────────────────────────────────────────────
 if $EPHEMERAL; then
-  HARNXSS_DIR="$HARNXSS" "$hn" install --all --copy
+  HARNXSS_DIR="$HARNXSS" "$hn" install "$@" --copy
   echo
   echo "Done (ephemeral). Resources were copied in, nothing left on disk. Restart your AI tools (and 'exec fish') to pick up changes."
 else
-  HARNXSS_DIR="$HARNXSS" "$hn" install --all
+  HARNXSS_DIR="$HARNXSS" "$hn" install "$@"
   echo
   case ":$PATH:" in
     *":$bindir:"*) ;;

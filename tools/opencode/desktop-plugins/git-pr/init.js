@@ -594,7 +594,7 @@ module.exports = plugin.defineWindow((ctx) => {
             if (!repo) return [];
             return matching([st.pr, ...(st.others || [])].filter((p) => p && p.state === "OPEN"), text).map((p) => ({
                 id: String(p.number), label: `#${p.number} ${p.title}`, description: p.head, text: `#${p.number}`,
-                note: noteOf(repo, p, panel.details(dir, p.number)),
+                note: noteOf(repo, p),
             }));
         },
     });

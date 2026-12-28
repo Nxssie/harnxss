@@ -6,6 +6,8 @@ const P = require("./pr");
 const B = require("./bitbucket");
 
 const STALE_MS = 60000;
+// How long after a merge its pipelines, and those of a tag it leads to, are waited for.
+const AFTER_MERGE_MS = 15 * 60000;
 
 function ago(iso) {
     if (!iso) return "";
@@ -34,6 +36,7 @@ const REVIEWS = {
 const CHECKS = {
     failing: { icon: "git-x", color: "status-danger" },
     pending: { icon: "git-pending", color: "status-warning" },
+    paused: { icon: "git-pending", color: "status-warning" },
     passing: { icon: "git-check", color: "status-success" },
     skipped: { icon: "git-check", color: "icon-weaker" },
 };
@@ -49,6 +52,7 @@ function mergeText(d) {
     if (d.checks === "failing") return "Some checks are failing";
     if (d.review === "REVIEW_REQUIRED") return "Needs an approving review";
     if (d.checks === "pending") return "Checks are running";
+    if (d.checks === "paused") return "A pipeline waits for a manual step";
     if (d.mergeState === "BEHIND") return "Behind the base branch";
     if (d.mergeState === "BLOCKED") return "Blocked by the repository's rules";
     if (d.host === "Bitbucket") return d.blockers ? "Nothing blocks merging" : "Open";
@@ -292,7 +296,7 @@ module.exports = function createPanel(env) {
     // "1 failing, 2 running, 3 passed"
     function tally(list) {
         const count = (state) => list.filter((c) => c.state === state).length;
-        return [["failing", "failing"], ["pending", "running"], ["passing", "passed"], ["skipped", "skipped"]]
+        return [["failing", "failing"], ["pending", "running"], ["paused", "waiting"], ["passing", "passed"], ["skipped", "skipped"]]
             .filter(([s]) => count(s) > 0).map(([s, word]) => `${count(s)} ${word}`).join(", ");
     }
 
@@ -309,9 +313,9 @@ module.exports = function createPanel(env) {
         const out = [
             line("pr-hold-comments", d.unresolved > 0 ? "pending" : "passing", "Comments", d.unresolved > 0 ? `${d.unresolved} unresolved` : d.items.length > 0 ? "all resolved" : "none", go("conversation")),
             line("pr-hold-pipelines", d.checksError ? "skipped" : d.checks === "none" ? "skipped" : d.checks, "Pipelines",
-                d.checksError ? "could not be read" : tally(d.checkList) || "none for this commit", go("checks")),
+                d.checksError ? "could not be read" : tally(d.checkList) || (d.state === "MERGED" ? "none for the merge yet" : "none for this commit"), go("checks")),
         ];
-        (d.mergeChecks || []).forEach((c, i) => {
+        (d.state === "OPEN" && d.mergeChecks || []).forEach((c, i) => {
             if (c.state === "passing" && !c.blocking) return;
             out.push(line(`pr-hold-${i}`, c.state, c.name, c.reason, c.blocking ? ui.badge({ text: "blocks merging", variant: "danger" }) : null));
         });
@@ -434,6 +438,7 @@ module.exports = function createPanel(env) {
                     ui.text(group.title, { size: 13, weight: "medium", color: "text-chrome", noWrap: true }),
                     small([tally(steps.map(([c]) => c)), group.note].filter(Boolean).join(" · "), { truncate: true, grow: 1, shrink: true }),
                 ]),
+                group.state === "paused" ? button(view, `pr-pipeline-run-${id}`, "Run on Bitbucket", () => System.OpenExternal(url)) : null,
                 ui.iconButton({ key: `pr-pipeline-url-${id}`, icon: "arrow-up-right", size: "small", variant: "ghost", label: `Open ${group.title}`, onPress: view.Handler(() => System.OpenExternal(url)) }),
             ]),
             shown ? ui.col({ w: "full", pl: 22 }, steps.map(([c, i]) => row(c, i))) : null,
@@ -443,7 +448,7 @@ module.exports = function createPanel(env) {
     function checks(view, dir, e) {
         const d = e.data;
         if (d.checksError) return [small(`Could not read the pipelines: ${d.checksError}`, { color: "status-danger" })];
-        if (d.checkList.length === 0) return [small(e.bitbucket ? "No pipelines for this commit" : "No checks")];
+        if (d.checkList.length === 0) return [small(e.bitbucket ? (d.state === "MERGED" ? "No pipelines for the merge yet" : "No pipelines for this commit") : "No checks")];
         const row = (c, i) => {
             const look = CHECKS[c.state];
             const log = c.state === "failing" && c.job != null ? c.job : null;
@@ -451,7 +456,7 @@ module.exports = function createPanel(env) {
                 ui.icon(look.icon, { size: 14, color: look.color }),
                 ui.text(c.name, { size: 13, color: c.state === "skipped" ? "text-weak" : "text-chrome", truncate: true, shrink: true }),
                 small(c.detail, { truncate: true, grow: 1, shrink: true, color: "text-weaker" }),
-                small(c.state === "skipped" ? "skipped" : c.state === "pending" ? "running" : took(c.seconds), { tabular: true, noWrap: true }),
+                small(c.state === "skipped" ? "skipped" : c.state === "pending" ? "running" : c.state === "paused" ? "waiting" : took(c.seconds), { tabular: true, noWrap: true }),
                 log != null ? button(view, `pr-log-${log}`, e.open[log] ? "Hide log" : "Log", () => toggleLog(dir, e, log)) : null,
                 c.url && !c.group ? ui.iconButton({ key: `pr-check-url-${i}`, icon: "arrow-up-right", size: "small", variant: "ghost", label: `Open ${c.name}`, onPress: view.Handler(() => System.OpenExternal(c.url)) }) : null,
             ]);
@@ -546,6 +551,7 @@ module.exports = function createPanel(env) {
         const version = `${e.key}:${changed.Version()}:${env.changed.Version()}`;
         const failing = (d.checkList || []).filter((c) => c.state === "failing").length;
         const running = (d.checkList || []).filter((c) => c.state === "pending").length;
+        const waiting = (d.checkList || []).filter((c) => c.state === "paused").length;
         const body = e.tab === "files" ? files(e) : view.Memo("pr-content", `${version}:${e.tab}`, () => ui.col(
             { key: `pr-scroll-${e.key}-${e.tab}`, w: "full", grow: 1, minH: 0, scrollY: true, px: 16, py: 12, gap: e.tab === "checks" || e.tab === "commits" ? 2 : 12 },
             e.tab === "conversation" ? conversation(view, dir, e)
@@ -559,7 +565,7 @@ module.exports = function createPanel(env) {
                 items: [
                     { id: "overview", label: "Overview" },
                     { id: "conversation", label: "Conversation", badge: d.items.length > 0 ? String(d.items.length) : undefined },
-                    d.checkList ? { id: "checks", label: "Checks", badge: failing > 0 ? `${failing} failing` : running > 0 ? `${running} running` : undefined } : null,
+                    d.checkList ? { id: "checks", label: "Checks", badge: failing > 0 ? `${failing} failing` : running > 0 ? `${running} running` : waiting > 0 ? `${waiting} waiting` : undefined } : null,
                     { id: "files", label: "Files", badge: d.files == null ? undefined : String(d.files) },
                     d.commits ? { id: "commits", label: "Commits" } : null,
                 ].filter(Boolean),
@@ -589,8 +595,22 @@ module.exports = function createPanel(env) {
         },
     });
 
+    // Whether a Bitbucket pull request's pipelines may still change by themselves.
+    function moving(d) {
+        if (!d || d.state === "CLOSED") return false;
+        if ((d.checkList || []).some((c) => c.state === "pending" || c.state === "paused")) return true;
+        return d.state === "MERGED" && Date.now() - Date.parse(d.updatedAt) < AFTER_MERGE_MS;
+    }
+
     return {
         repoOf,
+        // Those seen merged since the app opened, last first: the lists only have the open ones.
+        merged(dir) {
+            const repo = repoOf(dir);
+            return !repo ? [] : Object.values(prs)
+                .filter((e) => e.repo === repo.name && e.bitbucket === repo.bitbucket && e.data && e.data.state === "MERGED")
+                .sort((a, b) => b.loadedAt - a.loadedAt).map((e) => e.data);
+        },
         // The number of the pull request on screen, or null.
         shown(dir) {
             const s = ctx.GetService("Sessions").Routed();
@@ -608,7 +628,7 @@ module.exports = function createPanel(env) {
             if (!s || !repo) return;
             for (const e of Object.values(prs)) {
                 if (e.bitbucket !== repo.bitbucket || e.repo !== repo.name) continue;
-                if (e.bitbucket && !(e.data && e.data.state === "OPEN" && e.data.checks !== "none" && e.data.checkList.some((c) => c.state === "pending"))) continue;
+                if (e.bitbucket && !moving(e.data)) continue;
                 if (Date.now() - e.loadedAt > STALE_MS * 0.9 && Layout.PanelState(String(e.number), s.id) === "visible") load(dir, e);
             }
         },

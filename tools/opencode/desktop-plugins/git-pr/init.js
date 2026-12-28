@@ -365,7 +365,7 @@ module.exports = plugin.defineWindow((ctx) => {
     }
 
     function checksText(checks) {
-        return { failing: "checks failing", pending: "checks running", passing: "checks passed" }[checks];
+        return { failing: "checks failing", pending: "checks running", paused: "waiting for you", passing: "checks passed" }[checks];
     }
 
     // A card row whose actions open in the "actions" flyout beside it. The popover hangs at the
@@ -450,6 +450,13 @@ module.exports = plugin.defineWindow((ctx) => {
                             { dir, kind: "pr", number: pr.number, current: false }));
                     });
                 }
+            }
+
+            // Merged ones the user has seen, for the pipelines of the merge
+            for (const pr of panel.merged(dir).filter((p) => !findPr(st, p.number)).slice(0, 3)) {
+                rows.push(row(view, `git-pr-merged-${pr.number}`, prIcon(pr, 16), `#${pr.number}: ${pr.title}`,
+                    ui.text(checksText(pr.checks) || "merged", { size: 12, color: "text-weak", noWrap: true }),
+                    () => { Popover.Close(); panel.open(pr.number); }, { chevron: false }));
             }
 
             if (st.ghError) {

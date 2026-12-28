@@ -7,7 +7,7 @@ const { clean } = require("./pr");
 const LIST_FIELDS = ["values.id", "values.title", "values.state", "values.draft", "values.source.branch.name", "values.destination.branch.name", "next", "size"];
 const PR_FIELDS = [
     "id", "title", "state", "draft", "summary.raw", "author.display_name", "source.branch.name", "destination.branch.name",
-    "source.commit.hash", "destination.commit.hash", "created_on", "updated_on", "close_source_branch",
+    "source.commit.hash", "destination.commit.hash", "merge_commit.hash", "created_on", "updated_on", "close_source_branch",
     "destination.branch.merge_strategies", "destination.branch.default_merge_strategy",
     "participants.user.display_name", "participants.role", "participants.approved", "participants.state",
 ];
@@ -15,8 +15,8 @@ const COMMENT_FIELDS = [
     "values.id", "values.content.raw", "values.user.display_name", "values.created_on", "values.inline.path", "values.inline.to", "values.inline.from",
     "values.parent.id", "values.deleted", "values.resolution", "next", "size",
 ];
-const PIPELINE_FIELDS = ["values.uuid", "values.build_number", "values.state.name", "values.state.result.name", "values.created_on", "values.target.ref_name", "values.target.commit.hash"];
-const STEP_FIELDS = ["values.uuid", "values.name", "values.state.name", "values.state.result.name", "values.started_on", "values.completed_on"];
+const PIPELINE_FIELDS = ["values.uuid", "values.build_number", "values.state.name", "values.state.result.name", "values.state.stage.name", "values.created_on", "values.target.ref_type", "values.target.ref_name", "values.target.commit.hash"];
+const STEP_FIELDS = ["values.uuid", "values.name", "values.state.name", "values.state.result.name", "values.state.stage.name", "values.started_on", "values.completed_on"];
 
 // The ways to merge, as Bitbucket names them. A repository may allow only some.
 const STRATEGIES = {
@@ -166,42 +166,71 @@ function stepState(state) {
     return result === "NOT_RUN" || result === "SKIPPED" ? "skipped" : "pending";
 }
 
-// The first of these that any step is in is the pipeline's.
-const ORDER = ["failing", "pending", "passing", "skipped"];
+// Whether it waits for someone to run a manual step, or to resume it.
+const paused = (state) => ["PAUSED", "HALTED"].includes(String((state && state.stage && state.stage.name) || "").toUpperCase());
 
-// The commit's last pipelines. A pull request names its commit by a short hash, which the filter by
+// The first of these that any step is in is the pipeline's.
+const ORDER = ["failing", "pending", "paused", "passing", "skipped"];
+
+// The commit's last pipelines, at most `max`. A pull request names its commit by a short hash, which the filter by
 // commit may not match, so without any by it they are looked for among the branch's and the latest.
-async function pipelinesOf(call, repo, commit, head) {
+async function pipelinesOf(call, repo, commit, head, max = 3) {
     const find = async (filter, pagelen) =>
         (await read(call, "listBitbucketRepoPipelines", Object.assign({ sort: "-created_on", pagelen }, filter, target(repo)), PIPELINE_FIELDS, listOf("uuid"))).values;
-    const direct = commit ? await find({ targetCommitHash: commit }, 3).catch(() => []) : [];
+    const direct = commit ? await find({ targetCommitHash: commit }, max).catch(() => []) : [];
     if (direct.length > 0) return { pipelines: direct, exact: true };
     const [ofBranch, latest] = await Promise.all([find({ targetBranch: head }, 10).catch(() => []), find({}, 50)]);
     const all = [...new Map([...ofBranch, ...latest].map((p) => [p.uuid, p])).values()];
     const hashOf = (p) => (p.target && p.target.commit && p.target.commit.hash) || "";
     const same = commit ? all.filter((p) => hashOf(p) && (hashOf(p).startsWith(commit) || commit.startsWith(hashOf(p)))) : [];
-    if (same.length > 0) return { pipelines: same.slice(0, 3), exact: true };
+    if (same.length > 0) return { pipelines: same.slice(0, max), exact: true };
     // Those that don't tell their commit may be of an earlier one.
     const untold = all.filter((p) => !hashOf(p) && (ofBranch.includes(p) || (p.target && p.target.ref_name === head)));
     return { pipelines: untold.slice(0, 1), exact: false };
 }
 
-// The steps of the commit's pipelines, in order and each with its pipeline as `group`, or `error` when they can't be read.
-async function checksOf(call, repo, commit, head) {
+const isTag = (p) => String((p.target && p.target.ref_type) || "").toLowerCase() === "tag";
+
+// The pipelines a merge set off: those of its commit and, when none is of a tag, the first of a tag
+// since then, as a release may tag a commit of its own. That one is `later`.
+async function mergePipelinesOf(call, repo, commit, base) {
+    const found = await pipelinesOf(call, repo, commit, base, 10);
+    const times = found.pipelines.map((p) => Date.parse(p.created_on)).filter(Number.isFinite);
+    if (!found.exact || times.length === 0 || found.pipelines.some(isTag)) return found;
+    const since = Math.min(...times);
+    const latest = await read(call, "listBitbucketRepoPipelines", Object.assign({ sort: "-created_on", pagelen: PAGE }, target(repo)), PIPELINE_FIELDS, listOf("uuid"))
+        .then((a) => a.values, () => []);
+    // Only when the list reaches back to the merge is its first tag the first one.
+    if (!latest.some((p) => Date.parse(p.created_on) <= since)) return found;
+    const tags = latest.filter((p) => isTag(p) && Date.parse(p.created_on) > since).sort((a, b) => Date.parse(a.created_on) - Date.parse(b.created_on));
+    return tags.length > 0 ? { pipelines: [tags[0], ...found.pipelines], exact: true, later: tags[0] } : found;
+}
+
+function refOf(p) {
+    const ref = p.target && p.target.ref_name;
+    return !ref ? "" : isTag(p) ? `tag ${ref}` : ref;
+}
+
+// The steps of the pipelines that `finding` resolves with, in order and each with its pipeline as
+// `group`, or `error` when they can't be read.
+async function checksOf(call, repo, finding) {
     try {
-        const { pipelines, exact } = await pipelinesOf(call, repo, commit, head);
+        const { pipelines, exact, later } = await finding;
         const steps = await Promise.all(pipelines.map((p) =>
             read(call, "listBitbucketRepoPipelineSteps", Object.assign({ pipelineId: p.uuid, pagelen: 100 }, target(repo)), STEP_FIELDS, listOf("uuid"))));
         const list = pipelines.flatMap((p, i) => {
-            const states = [stepState(p.state), ...steps[i].values.map((x) => stepState(x.state))];
+            // While it is paused no step runs: those left wait too.
+            const stateIn = (state) => stepState(state) === "pending" && (paused(state) || paused(p.state)) ? "paused" : stepState(state);
+            const states = [stateIn(p.state), ...steps[i].values.map((x) => stateIn(x.state))];
+            const note = [refOf(p), p === later ? "first tag after the merge" : exact ? "" : "latest of the branch"].filter(Boolean).join(", ");
             const common = {
                 detail: "", url: `https://bitbucket.org/${repo}/pipelines/results/${p.build_number}`,
-                group: { id: p.uuid, title: `Pipeline #${p.build_number}`, note: exact ? "" : "latest of the branch", state: ORDER.find((o) => states.includes(o)) },
+                group: { id: p.uuid, title: `Pipeline #${p.build_number}`, note, state: ORDER.find((o) => states.includes(o)) },
             };
             // One that has just started may have no steps yet.
-            if (steps[i].values.length === 0) return [Object.assign({ name: "Pipeline", state: stepState(p.state), job: null, seconds: null }, common)];
+            if (steps[i].values.length === 0) return [Object.assign({ name: "Pipeline", state: stateIn(p.state), job: null, seconds: null }, common)];
             return steps[i].values.map((x) => Object.assign({
-                name: x.name || "Step", state: stepState(x.state), job: `${p.uuid}|${x.uuid}`,
+                name: x.name || "Step", state: stateIn(x.state), job: `${p.uuid}|${x.uuid}`,
                 seconds: x.started_on && x.completed_on ? (Date.parse(x.completed_on) - Date.parse(x.started_on)) / 1000 : null,
             }, common));
         });
@@ -234,7 +263,10 @@ async function load(call, repo, number) {
         pages(call, "listBitbucketRepoPullRequestComments", target(repo, number), COMMENT_FIELDS),
         mergeChecksOf(call, repo, number),
     ]);
-    const { list: checkList, error: checksError } = await checksOf(call, repo, hash(p.source), branch(p.source));
+    // Once merged, what matters is what the merge set off.
+    const { list: checkList, error: checksError } = await checksOf(call, repo, stateOf(p.state) === "MERGED"
+        ? mergePipelinesOf(call, repo, (p.merge_commit && p.merge_commit.hash) || "", branch(p.destination))
+        : pipelinesOf(call, repo, hash(p.source), branch(p.source)));
     const states = checkList.map((c) => c.state);
     const items = itemsOf(comments.values);
     const reviewers = (p.participants || []).filter((x) => x.role === "REVIEWER" || x.approved).map((x) => ({ name: name(x.user), state: reviewState(x) }));
@@ -243,11 +275,11 @@ async function load(call, repo, number) {
         host: "Bitbucket",
         id: String(number), number, title: p.title, url: urlOf(repo, number), body: clean(p.summary && p.summary.raw),
         oid: versionOf(p), state: stateOf(p.state), draft: Boolean(p.draft), author: name(p.author), mine: false,
-        createdAt: p.created_on || null, head: branch(p.source), base: branch(p.destination),
+        createdAt: p.created_on || null, updatedAt: p.updated_on || null, head: branch(p.source), base: branch(p.destination),
         mergeable: "UNKNOWN", mergeState: "", mergeChecks, blockers: mergeChecks && mergeChecks.filter((c) => c.blocking).map((c) => c.name), strategies: allowed.length > 0 ? allowed : COMMON, closesBranch: p.close_source_branch === true,
         review: reviewers.some((r) => r.state === "CHANGES_REQUESTED") ? "CHANGES_REQUESTED" : "",
         add: null, del: null, files: null, labels: [], reviewers, commits: null, checkList, checksError,
-        checks: states.includes("failing") ? "failing" : states.includes("pending") ? "pending" : states.length > 0 ? "passing" : "none",
+        checks: states.includes("failing") ? "failing" : states.includes("pending") ? "pending" : states.includes("paused") ? "paused" : states.length > 0 ? "passing" : "none",
         items, unresolved: items.filter((i) => !i.resolved).length,
         hidden: { items: 0, newer: comments.more, commits: 0, checks: 0 },
     };
@@ -354,6 +386,10 @@ async function describe(call, repo, number) {
     // Whether the pull request's own pipelines are found.
     out.pipelinesOfCommit = await pipelinesOf(call, repo, hash(pr && pr.source), branch(pr && pr.source))
         .then(({ pipelines, exact }) => ({ found: pipelines.length, exact }), () => "failed");
+    if (pr && pr.state === "MERGED") {
+        out.pipelinesOfMerge = await mergePipelinesOf(call, repo, (pr.merge_commit && pr.merge_commit.hash) || "", branch(pr.destination))
+            .then(({ pipelines, exact, later }) => ({ found: pipelines.length, exact, tags: pipelines.filter(isTag).length, later: Boolean(later) }), () => "failed");
+    }
     const comments = await record("listBitbucketRepoPullRequestComments", { pagelen: PAGE, page: 1 }, { fields: COMMENT_FIELDS });
     out.comments = comments && { size: Number(comments.size), received: (comments.values || []).length };
     const code = (v) => typeof v === "boolean" || (typeof v === "string" && /^\w+$/.test(v)) ? v : undefined;
@@ -364,7 +400,7 @@ async function describe(call, repo, number) {
     const inRepo = (operation, inputs) => record(operation, inputs, {}, target(repo));
     const pipelines = await inRepo("listBitbucketRepoPipelines", { sort: "-created_on", pagelen: 3 });
     const pipeline = pipelines && pipelines.values && pipelines.values[0];
-    out.pipelineStates = ((pipelines && pipelines.values) || []).map((p) => [code(p.state && p.state.name), code(p.state && p.state.result && p.state.result.name)]);
+    out.pipelineStates = ((pipelines && pipelines.values) || []).map((p) => [code(p.state && p.state.name), code(p.state && p.state.result && p.state.result.name), code(p.state && p.state.stage && p.state.stage.name)]);
     if (pipeline && pipeline.uuid) {
         const steps = await inRepo("listBitbucketRepoPipelineSteps", { pipelineId: pipeline.uuid });
         const step = steps && steps.values && steps.values[0];
